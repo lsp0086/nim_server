@@ -18,16 +18,31 @@ NVIDIA NIM 本地代理(Flutter 桌面应用,macOS / Windows / Linux)。
 - **免费模型清单**:每 60 秒自动(或界面手动 / CLI 脚本)拉取
   `build.nvidia.com` 目录中标注 **Free Endpoint**(`nimType` 标签)的模型,
   与上游 `/v1/models` 可调用列表交叉标注,`/v1/models` 返回 `nim_free` 字段。
-- **界面**:服务 / 密钥 / 模型 / 日志四个页签;实时统计请求数、重试数、
-  每个 Key 的状态与冷却倒计时、运行日志。
+- **界面**:深色开发者工具风(统一设计规范 `lib/ui/theme.dart` + 共享组件
+  `lib/ui/widgets.dart`);服务 / 密钥 / 模型 / 日志四个页签;实时统计请求数、
+  重试数、每个 Key 的状态与冷却倒计时、运行日志;输入框支持 Cmd+C/X/V/A
+  复制/剪切/粘贴/全选(见下)。
+- **快捷键(macOS)**:输入框聚焦时 Cmd+C/X/V/A 由
+  `macos/Runner/MainFlutterWindow.swift` 的本地事件监视器兜底
+  (Flutter 框架映射表缺失 paste:/copy:/cut:/selectAll:;撤销/重做由 Edit
+  菜单承接);纯函数 `editCommand(keyCode:characters:modifiers:)` 有
+  `macos/RunnerTests/RunnerTests.swift` 回归覆盖(含 Dvorak/JIS/CapsLock 场景)。
 
 ## 快速开始
 
 ### 1. 准备 Key 私有目录(仓库不包含任何 Key)
 
+应用按以下顺序自动探测 Key 目录(可在「密钥」页显式修改):
+
+1. `./nim_server_private`(项目内的子目录)
+2. `../nim_server_private`(与项目同级,**默认布局,私有仓库放这里**)
+3. 打包后的 `.app` 同级目录
+4. `~/.nim_server/keys`
+
 ```bash
 mkdir -p ~/.nim_server/keys
-# 把你的私有 key 文件(每行一个 nvapi-xxx,*.txt)放进该目录
+# 或把私有仓库克隆到与本项目同级:git clone <private-repo> nim_server_private
+# 私有仓库结构:nim_server_private/nim_keys_300.txt(每行一个 nvapi-xxx)
 ```
 
 ### 2. 运行(界面模式)
@@ -66,6 +81,44 @@ dart run bin/fetch_free_models.dart --keys-dir ~/.nim_server/keys
 # 结果同时写入 ~/.nim_server/nim_free_models.json
 ```
 
+### 6. 本地打包(macOS)
+
+```bash
+./build_macos.command        # 或双击运行
+```
+
+流程:`flutter pub get → analyze → test → build macos --release` →
+产物 `dist/nim_server-macos.zip`(含 `nim_server.app`)+ `dist/SHA256SUMS`
+→ 清理 `build/` 与 `.dart_tool/` 缓存。`dist/` 已加入 `.gitignore`。
+(运行前先退出 flutter run 会话;Flutter 路径会自动探测,也可用
+`FLUTTER_BIN` 环境变量指定。)
+
+### 7. 虚拟模型 / Switch(一个模型名切换不同模型)
+
+在「模型」页顶部:**Switch 模型**——给一个别名(默认 `nim-switch`)配两个
+目标模型 A/B,拨动开关即在两者间切换;另有别名表可添加任意
+`别名 → 真实模型`。代理会把请求体里的 `model` 改写为真实模型再转发
+(日志可见 `虚拟模型 nim-switch → xxx`),客户端软件固定填别名即可,
+不用改客户端配置就能在程序里换模型。
+
+```bash
+# 客户端始终这样请求
+curl http://127.0.0.1:8000/v1/chat/completions \
+  -H "Authorization: Bearer sk-nim300-7f3a9c2e1b4d6f80" \
+  -H "Content-Type: application/json" \
+  -d '{"model":"nim-switch","messages":[{"role":"user","content":"hi"}]}'
+```
+
+`GET /local/virtual-models` 可查看当前生效的虚拟模型表。
+
+### 8. CI(github.com/lsp0086/nim_server)
+
+`.github/workflows/ci.yml`:push / PR / 每周定时触发 `analyze + 单测`;
+`smoke` job 用 `secrets.PRIVATE_REPO_TOKEN` 检出私有 Key 仓库
+(`lsp0086/nim_server_private`),无界面启动服务并跑 `.github/scripts/smoke.sh`
+(鉴权 → `/v1/models` 免费标注 → 对话),日志脱敏后作为 artifact 上传;
+另有 macOS / Linux / Windows debug 构建矩阵。
+
 ## 接口
 
 | 端点 | 说明 |
@@ -87,6 +140,42 @@ dart run bin/fetch_free_models.dart --keys-dir ~/.nim_server/keys
   `nemotron-3_5-embed-8b` ≡ `nemotron-3.5-embed-8b`),与可调用列表取交集。
 - 交叉验证示例(2026-12-05):可调用 31 个,其中 19 个标注免费。
 
+## 应用图标(全平台)
+
+- **设计源**:`assets/icon/app_icon.svg` —— 深色圆角底 + NVIDIA 绿"N",
+  绿色斜笔象征代理流量通道,配色取自 `lib/ui/theme.dart`。
+- **主图**:`assets/icon/app_icon.png`(1024×1024,自 SVG 栅格化,
+  macOS/Windows/Linux 全部由它生成)。
+
+换图标的完整流程:
+
+```bash
+# 1. 编辑 assets/icon/app_icon.svg,栅格化为主图(任选其一):
+python3 -c "import cairosvg; cairosvg.svg2png(url='assets/icon/app_icon.svg', write_to='assets/icon/app_icon.png', output_width=1024, output_height=1024)"
+#    —— 或直接用设计工具(Figma/Illustrator)导出 1024 PNG 覆盖主图
+
+# 2. macOS + Windows
+dart run flutter_launcher_icons
+
+# 3. Linux(自动内嵌,至此全部平台完成)
+dart run tool/embed_linux_icon.dart
+```
+
+说明:
+
+- `flutter_launcher_icons`(0.13/0.14 实测)**不支持 Linux**;它留给 Linux 的
+  手工活(往 `my_application.cc` 贴 PNG C 数组、或手写 GResource/CMake 规则)
+  由 `tool/embed_linux_icon.dart` 自动完成:生成
+  `linux/runner/resources/app_icon.h`,并**幂等**接线
+  `my_application.cc`(include + `gtk_window_set_icon`,`[app-icon:*]` 标记,
+  重复执行 / 更换图标都不会重复插入)。
+- 图标以 C 数组内嵌进可执行文件:不依赖运行时路径推导,不依赖构建机上的
+  glib 工具链,构建树 / 安装后行为一致(代价:可执行文件约 +100KB)。
+- Windows 侧由库生成 256×256 单尺寸 `.ico`(Windows 会自行缩放,显示无差异)。
+- **复用到新项目**:复制 `assets/icon/`、`tool/embed_linux_icon.dart` 与
+  pubspec.yaml 中的 `flutter_launcher_icons:` 配置段,重跑上面第 2、3 步即可,
+  Linux 端不再需要任何手工声明。
+
 ## 项目结构
 
 ```
@@ -102,6 +191,8 @@ lib/
   ui/              # Flutter 界面:服务/密钥/模型/日志
 bin/serve.dart             # 无界面模式
 bin/fetch_free_models.dart # 手动拉取免费模型脚本
+tool/embed_linux_icon.dart # Linux 图标自动内嵌接线(见「应用图标」)
+assets/icon/               # 应用图标设计源(SVG)+ 主图 PNG
 test/                     # 核心逻辑单元测试
 ```
 

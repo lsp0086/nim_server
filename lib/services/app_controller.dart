@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:flutter/foundation.dart';
 
+import '../core/app_paths.dart';
 import '../core/config_store.dart';
 import '../core/key_pool.dart';
 import '../core/log_store.dart';
@@ -67,8 +68,10 @@ class AppController extends ChangeNotifier {
       upstream: upstream,
       log: log,
       modelsProvider: _modelsForServer,
+      virtualModels: config.virtualModels,
     );
-    log.info('nim_server 初始化完成,Key 目录: ${config.keysDir}');
+    // keysDir 留空 = 自动探测,不做持久化(见 keysDir 字段注释)
+    log.info('nim_server 初始化完成');
     await loadKeys();
     await refreshModels(force: true);
 
@@ -81,9 +84,13 @@ class AppController extends ChangeNotifier {
   }
 
   Future<void> loadKeys() async {
-    final n = await pool.loadFromDir(config.keysDir);
+    // 每次重载都重新解析:界面改目录后立即生效,配置留空时也能重新自动探测。
+    // 解析结果只透传给 pool(由 pool.keysDir 持有),不写回 config,
+    // 避免探测失败的回落路径被保存后永久禁用自动探测。
+    final dir = AppPaths.resolveKeysDir(config.keysDir);
+    final n = await pool.loadFromDir(dir);
     if (n == 0) {
-      log.warn('Key 目录为空或不存在: ${config.keysDir} — 请将私有 key 文件放入该目录后点击"重新加载"');
+      log.warn('Key 目录为空或不存在: $dir — 请将私有 key 文件放入该目录后点击"重新加载"');
     } else {
       log.success('已加载 $n 个 Key(来源 ${pool.loadedFiles.length} 个文件)');
     }
@@ -91,7 +98,10 @@ class AppController extends ChangeNotifier {
   }
 
   Future<void> startService() async {
-    if (serviceRunning) return;
+    if (serviceRunning) {
+      log.info('启动请求被忽略:服务已在运行 (${server!.address})');
+      return;
+    }
     if (pool.keys.isEmpty) {
       log.error('无法启动:Key 池为空,请先配置 Key 私有目录');
       return;
@@ -109,6 +119,10 @@ class AppController extends ChangeNotifier {
   }
 
   Future<void> stopService() async {
+    if (!serviceRunning) {
+      log.info('停止请求被忽略:服务未在运行');
+      return;
+    }
     await server?.stop();
     notifyListeners();
   }
@@ -131,6 +145,54 @@ class AppController extends ChangeNotifier {
   }
 
   void scheduleRefreshTimer() => _scheduleRefreshTimer();
+
+  // ===== 虚拟模型 / Switch =====
+
+  /// 新增或修改一个虚拟模型(别名 → 真实模型),即时生效并持久化。
+  Future<void> setVirtualModel(String alias, String target) async {
+    alias = alias.trim();
+    if (alias.isEmpty || target.isEmpty) return;
+    config.virtualModels[alias] = target;
+    await config.save();
+    log.info('虚拟模型 $alias → $target');
+    notifyListeners();
+  }
+
+  Future<void> removeVirtualModel(String alias) async {
+    config.virtualModels.remove(alias);
+    await config.save();
+    notifyListeners();
+  }
+
+  /// 翻转 Switch 指向(optionA ↔ optionB)。
+  Future<void> flipSwitch() async {
+    config.flipSwitch();
+    await config.save();
+    log.info('Switch 模型 ${config.switchAlias} → ${config.switchTarget}');
+    notifyListeners();
+  }
+
+  /// 修改 Switch 的两个候选目标。
+  Future<void> setSwitchOption(int index, String model) async {
+    if (index < 0 || index >= config.switchOptions.length) return;
+    config.switchOptions[index] = model;
+    if (config.switchActiveIndex == index) {
+      config.switchTarget = model;
+    }
+    await config.save();
+    notifyListeners();
+  }
+
+  /// 重命名 Switch 别名(同步虚拟模型表)。
+  Future<void> renameSwitchAlias(String newAlias) async {
+    newAlias = newAlias.trim();
+    if (newAlias.isEmpty || newAlias == config.switchAlias) return;
+    config.virtualModels.remove(config.switchAlias);
+    config.switchAlias = newAlias;
+    config.switchTarget = config.switchOptions[config.switchActiveIndex];
+    await config.save();
+    notifyListeners();
+  }
 
   Future<void> saveConfig() async {
     await config.save();

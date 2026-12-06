@@ -48,6 +48,10 @@ nim_keys*.txt
 *.nimkeys
 nim_free_models.json
 nim_models_cache.json
+/models.json
+/chat.json
+/serve.log
+/dist/
 
 # Android Studio will place build artifacts here
 /android/app/debug

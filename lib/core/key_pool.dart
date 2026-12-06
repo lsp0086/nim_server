@@ -24,9 +24,10 @@ class KeyInfo {
     return blockedUntil!.difference(DateTime.now()).inSeconds + 1;
   }
 
+  /// 日志/界面展示用的脱敏:仅保留方案前缀与末 4 位。
   String get masked {
-    if (key.length <= 12) return key;
-    return '${key.substring(0, 9)}...${key.substring(key.length - 4)}';
+    if (key.length <= 12) return '***';
+    return '${key.substring(0, 6)}...${key.substring(key.length - 4)}';
   }
 
   Map<String, dynamic> toJson() => {

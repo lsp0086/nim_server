@@ -31,6 +31,7 @@ class LogStore {
   final List<LogEntry> entries = [];
   final _controller = StreamController<LogEntry>.broadcast();
   bool _fileReady = false;
+  bool _fileBroken = false;
 
   Stream<LogEntry> get stream => _controller.stream;
 
@@ -41,6 +42,9 @@ class LogStore {
       entries.removeRange(0, entries.length - maxEntries);
     }
     _controller.add(entry);
+    // 调试期同步打到控制台(flutter run / IDE 调试台可见),不再只能翻文件
+    // ignore: avoid_print
+    print('${entry.timeText} [${entry.levelText}] ${entry.message}');
     _appendFile(entry);
   }
 
@@ -52,6 +56,7 @@ class LogStore {
   void clear() => entries.clear();
 
   Future<void> _appendFile(LogEntry e) async {
+    if (_fileBroken) return;
     if (!_fileReady) {
       _fileReady = true;
       await AppPaths.ensureDataDirs();
@@ -62,8 +67,11 @@ class LogStore {
         '${e.time.toIso8601String()} [${e.levelText}] ${e.message}\n',
         mode: FileMode.append,
       );
-    } catch (_) {
-      // 文件不可写时静默降级
+    } catch (err) {
+      // 文件不可写:只提示一次,后续降级为内存 + 控制台,不再静默
+      _fileBroken = true;
+      // ignore: avoid_print
+      print('日志文件写入失败(${AppPaths.logFile}): $err — 已降级为仅控制台输出');
     }
   }
 

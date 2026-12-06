@@ -74,5 +74,29 @@ void main() {
       expect(c.maxAttempts, 10);
       expect(c.refreshIntervalSeconds, 60);
     });
+
+    test('虚拟模型 / Switch 默认与翻转', () {
+      final c = AppConfig();
+      expect(c.switchAlias, 'nim-switch');
+      expect(c.virtualModels['nim-switch'], c.switchOptions.first);
+      final a = c.switchTarget;
+      c.flipSwitch();
+      final b = c.switchTarget;
+      expect(a, isNot(b));
+      expect(c.switchActiveIndex, 1);
+      expect(c.virtualModels['nim-switch'], b);
+      c.flipSwitch();
+      expect(c.switchTarget, a);
+    });
+
+    test('自定义虚拟模型表', () {
+      final c = AppConfig(
+        virtualModelsInit: {'my-fast': 'nvidia/nemotron-3.5-bolt-e4b'},
+      );
+      // Switch 别名会自动补上,共 2 条
+      expect(c.virtualModels.length, 2);
+      expect(c.virtualModels['my-fast'], 'nvidia/nemotron-3.5-bolt-e4b');
+      expect(c.switchTarget, isNotEmpty);
+    });
   });
 }

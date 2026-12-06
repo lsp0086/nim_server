@@ -238,7 +238,13 @@ class ModelCatalogService {
   /// 拉取上游模型清单并按目录标签标注免费属性。
   /// 上游 429 时自动换 Key(由调用方 KeyPool 处理),失败返回错误信息。
   Future<ModelRefreshResult> refresh({int maxAttempts = 5}) async {
-    if (_refreshing) return _cache ?? await _emptyResult('刷新中');
+    if (_refreshing) {
+      // 已有刷新在进行:等它完成,而不是返回空结果
+      while (_refreshing) {
+        await Future.delayed(const Duration(milliseconds: 200));
+      }
+      return _cache ?? await _emptyResult('刷新未完成');
+    }
     _refreshing = true;
     try {
       // 1. 上游模型清单

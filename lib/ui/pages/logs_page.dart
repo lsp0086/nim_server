@@ -5,6 +5,8 @@ import 'package:flutter/material.dart';
 import '../../core/app_paths.dart';
 import '../../core/log_store.dart';
 import '../../services/app_controller.dart';
+import '../theme.dart';
+import '../widgets.dart';
 
 class LogsPage extends StatefulWidget {
   const LogsPage({super.key, required this.controller});
@@ -22,7 +24,12 @@ class _LogsPageState extends State<LogsPage> {
   @override
   void initState() {
     super.initState();
-    _sub = widget.controller.log.stream.listen((_) => _jumpToEnd());
+    // 新日志到达立即重建列表 + 滚动到底部,不再等界面定时器
+    _sub = widget.controller.log.stream.listen((_) {
+      if (!mounted) return;
+      setState(() {});
+      _jumpToEnd();
+    });
   }
 
   void _jumpToEnd() {
@@ -45,23 +52,29 @@ class _LogsPageState extends State<LogsPage> {
     final log = widget.controller.log;
     return Column(
       children: [
-        Padding(
-          padding: const EdgeInsets.all(12),
+        // ---- 顶栏 ----
+        Container(
+          padding: const EdgeInsets.symmetric(
+            horizontal: AppTheme.s16,
+            vertical: AppTheme.s12,
+          ),
           child: Row(
             children: [
-              Text(
-                '共 ${log.entries.length} 条',
-                style: const TextStyle(color: Color(0xFF8A93A3), fontSize: 12),
+              const Text(
+                '运行日志',
+                style: TextStyle(fontSize: 15, fontWeight: FontWeight.w700),
               ),
+              const SizedBox(width: AppTheme.s8),
+              Pill('${log.entries.length} 条'),
               const Spacer(),
               OutlinedButton.icon(
-                icon: const Icon(Icons.folder_open_outlined, size: 18),
-                label: const Text('打开日志目录'),
+                icon: const Icon(Icons.folder_open_outlined, size: 16),
+                label: const Text('日志目录'),
                 onPressed: () => AppPaths.openDir(AppPaths.logDir),
               ),
-              const SizedBox(width: 8),
+              const SizedBox(width: 6),
               OutlinedButton.icon(
-                icon: const Icon(Icons.delete_outline, size: 18),
+                icon: const Icon(Icons.delete_outline, size: 16),
                 label: const Text('清空'),
                 onPressed: () {
                   log.clear();
@@ -71,39 +84,66 @@ class _LogsPageState extends State<LogsPage> {
             ],
           ),
         ),
-        const Divider(height: 1),
+        const Divider(height: 1, color: AppTheme.border),
+        // ---- 列表 ----
         Expanded(
           child: log.entries.isEmpty
-              ? const Center(
-                  child: Text(
-                    '暂无日志',
-                    style: TextStyle(color: Color(0xFF8A93A3)),
-                  ),
-                )
+              ? const EmptyState('暂无日志', icon: Icons.article_outlined)
               : ListView.builder(
                   controller: _scroll,
-                  padding: const EdgeInsets.symmetric(vertical: 8),
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: AppTheme.s16,
+                    vertical: AppTheme.s8,
+                  ),
                   itemCount: log.entries.length,
                   itemBuilder: (context, i) {
                     final e = log.entries[i];
-                    final color = switch (e.level) {
-                      LogLevel.info => const Color(0xFFC9D1D9),
-                      LogLevel.success => const Color(0xFF76B900),
-                      LogLevel.warn => const Color(0xFFF5A524),
-                      LogLevel.error => const Color(0xFFE5484D),
+                    final (color, label) = switch (e.level) {
+                      LogLevel.info => (AppTheme.textSecondary, 'INFO'),
+                      LogLevel.success => (AppTheme.accent, 'OK'),
+                      LogLevel.warn => (AppTheme.warn, 'WARN'),
+                      LogLevel.error => (AppTheme.danger, 'ERROR'),
                     };
                     return Padding(
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 16,
-                        vertical: 2,
-                      ),
-                      child: SelectableText(
-                        '${e.timeText} [${e.levelText}] ${e.message}',
-                        style: TextStyle(
-                          fontFamily: 'monospace',
-                          fontSize: 12,
-                          color: color,
-                        ),
+                      padding: const EdgeInsets.symmetric(vertical: 2),
+                      child: Row(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            e.timeText,
+                            style: const TextStyle(
+                              fontFamily: AppTheme.mono,
+                              fontSize: 11,
+                              color: AppTheme.textMuted,
+                            ),
+                          ),
+                          const SizedBox(width: AppTheme.s12),
+                          SizedBox(
+                            width: 44,
+                            child: Text(
+                              label,
+                              style: TextStyle(
+                                fontFamily: AppTheme.mono,
+                                fontSize: 11,
+                                fontWeight: FontWeight.w700,
+                                color: color,
+                              ),
+                            ),
+                          ),
+                          Expanded(
+                            child: SelectableText(
+                              e.message,
+                              style: TextStyle(
+                                fontFamily: AppTheme.mono,
+                                fontSize: 11.5,
+                                height: 1.4,
+                                color: color == AppTheme.textSecondary
+                                    ? AppTheme.textPrimary
+                                    : color,
+                              ),
+                            ),
+                          ),
+                        ],
                       ),
                     );
                   },

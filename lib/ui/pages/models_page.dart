@@ -1,6 +1,9 @@
 import 'package:flutter/material.dart';
 
 import '../../services/app_controller.dart';
+import '../theme.dart';
+import '../widgets.dart';
+import 'virtual_models_card.dart';
 
 class ModelsPage extends StatefulWidget {
   const ModelsPage({super.key, required this.controller});
@@ -18,136 +21,166 @@ class _ModelsPageState extends State<ModelsPage> {
   @override
   Widget build(BuildContext context) {
     final c = widget.controller;
-    final list = c.models.where((m) {
+    final all = c.models;
+    final list = all.where((m) {
       if (_freeOnly && !m.isFree) return false;
       if (_query.isEmpty) return true;
       return m.id.toLowerCase().contains(_query.toLowerCase());
     }).toList();
+    final freeCount = all.where((m) => m.isFree).length;
 
-    return Column(
+    return ListView(
+      padding: const EdgeInsets.all(AppTheme.s20),
       children: [
-        Padding(
-          padding: const EdgeInsets.all(16),
-          child: Wrap(
-            spacing: 12,
-            runSpacing: 8,
-            crossAxisAlignment: WrapCrossAlignment.center,
-            children: [
-              Text(
-                '免费 ${c.models.where((m) => m.isFree).length} / 共 ${c.models.length}',
-                style: const TextStyle(
-                  fontSize: 15,
-                  fontWeight: FontWeight.w700,
-                ),
-              ),
-              if (c.modelResult != null)
-                Text(
-                  '目录端点 ${c.modelResult!.catalogTotal} 个 · 刷新于 ${_fmtTime(c.modelsRefreshedAt)}',
-                  style: const TextStyle(
-                    color: Color(0xFF8A93A3),
-                    fontSize: 12,
-                  ),
-                ),
-              if (c.modelsError != null)
-                Text(
-                  '⚠ ${c.modelsError}',
-                  style: const TextStyle(
-                    color: Color(0xFFF5A524),
-                    fontSize: 12,
-                  ),
-                ),
-              const Spacer(),
-              SizedBox(
-                width: 220,
-                child: TextField(
-                  decoration: const InputDecoration(
-                    prefixIcon: Icon(Icons.search, size: 18),
-                    hintText: '搜索模型',
-                    isDense: true,
-                  ),
-                  onChanged: (v) => setState(() => _query = v),
-                ),
-              ),
-              FilterChip(
-                label: const Text('只看免费'),
-                selected: _freeOnly,
-                onSelected: (v) => setState(() => _freeOnly = v),
-              ),
-              c.modelsLoading
-                  ? const SizedBox(
-                      width: 22,
-                      height: 22,
-                      child: CircularProgressIndicator(strokeWidth: 2),
-                    )
-                  : FilledButton.icon(
-                      icon: const Icon(Icons.refresh),
-                      label: const Text('立即刷新'),
-                      onPressed: () => c.refreshModels(force: true),
+        VirtualModelsCard(controller: c),
+        const SizedBox(height: AppTheme.s16),
+        // ---- 工具栏(注意:Spacer 只能放在 Row/Flex 里,不能放 Wrap) ----
+        Row(
+          crossAxisAlignment: CrossAxisAlignment.center,
+          children: [
+            Expanded(
+              child: Wrap(
+                spacing: AppTheme.s12,
+                runSpacing: 6,
+                crossAxisAlignment: WrapCrossAlignment.center,
+                children: [
+                  Text.rich(
+                    TextSpan(
+                      children: [
+                        TextSpan(
+                          text: '$freeCount',
+                          style: const TextStyle(
+                            fontSize: 16,
+                            fontWeight: FontWeight.w700,
+                            color: AppTheme.accent,
+                          ),
+                        ),
+                        TextSpan(
+                          text: ' 免费 / 共 ${all.length}',
+                          style: const TextStyle(
+                            fontSize: 13,
+                            color: AppTheme.textSecondary,
+                          ),
+                        ),
+                      ],
                     ),
-            ],
-          ),
-        ),
-        const Divider(height: 1),
-        Expanded(
-          child: list.isEmpty
-              ? const Center(
-                  child: Text(
-                    '暂无模型,点击"立即刷新"',
-                    style: TextStyle(color: Color(0xFF8A93A3)),
                   ),
-                )
-              : ListView.separated(
-                  itemCount: list.length,
-                  separatorBuilder: (_, _) => const Divider(height: 1),
-                  itemBuilder: (context, i) {
-                    final m = list[i];
-                    return ListTile(
-                      dense: true,
-                      leading: Icon(
-                        m.isFree
-                            ? Icons.verified_outlined
-                            : Icons.payments_outlined,
-                        color: m.isFree
-                            ? const Color(0xFF76B900)
-                            : const Color(0xFF8A93A3),
+                  if (c.modelResult != null)
+                    Text(
+                      '目录端点 ${c.modelResult!.catalogTotal} 个 · 刷新于 ${_fmtTime(c.modelsRefreshedAt)}',
+                      style: const TextStyle(
+                        fontSize: 11.5,
+                        color: AppTheme.textMuted,
                       ),
-                      title: Text(
-                        m.id,
-                        style: const TextStyle(fontFamily: 'monospace'),
+                    ),
+                  if (c.modelsError != null)
+                    Text(
+                      '⚠ ${c.modelsError}',
+                      style: const TextStyle(
+                        fontSize: 11.5,
+                        color: AppTheme.warn,
                       ),
-                      subtitle: Text(
-                        'publisher: ${m.publisher}${m.contextWindow != null ? ' · ctx ${m.contextWindow}' : ''}',
+                    ),
+                  if (c.modelsLoading)
+                    const SizedBox(
+                      width: 14,
+                      height: 14,
+                      child: CircularProgressIndicator(
+                        strokeWidth: 2,
+                        color: AppTheme.accent,
                       ),
-                      trailing: _badge(
-                        m.isFree ? 'FREE' : '付费/未知',
-                        m.isFree
-                            ? const Color(0xFF76B900)
-                            : const Color(0xFF8A93A3),
-                      ),
-                    );
-                  },
+                    ),
+                ],
+              ),
+            ),
+            const SizedBox(width: AppTheme.s12),
+            SizedBox(
+              width: 220,
+              child: TextField(
+                style: const TextStyle(fontSize: 12),
+                decoration: const InputDecoration(
+                  prefixIcon: Icon(Icons.search, size: 16),
+                  hintText: '搜索模型',
+                  isDense: true,
                 ),
+                onChanged: (v) => setState(() => _query = v),
+              ),
+            ),
+            const SizedBox(width: AppTheme.s8),
+            FilterChip(
+              label: const Text('只看免费'),
+              selected: _freeOnly,
+              onSelected: (v) => setState(() => _freeOnly = v),
+            ),
+            const SizedBox(width: AppTheme.s8),
+            FilledButton.icon(
+              icon: const Icon(Icons.refresh, size: 16),
+              label: const Text('立即刷新'),
+              onPressed: () => c.refreshModels(force: true),
+            ),
+          ],
         ),
+        const Divider(height: 28, color: AppTheme.border),
+        if (list.isEmpty)
+          const EmptyState('没有匹配的模型', icon: Icons.search_off_outlined)
+        else
+          for (final m in list)
+            Container(
+              margin: const EdgeInsets.only(bottom: 6),
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+              decoration: BoxDecoration(
+                color: AppTheme.surface,
+                borderRadius: BorderRadius.circular(AppTheme.r10),
+                border: Border.all(color: AppTheme.border),
+              ),
+              child: Row(
+                children: [
+                  Icon(
+                    m.isFree
+                        ? Icons.verified_outlined
+                        : Icons.payments_outlined,
+                    size: 16,
+                    color: m.isFree ? AppTheme.accent : AppTheme.textSecondary,
+                  ),
+                  const SizedBox(width: AppTheme.s12),
+                  Expanded(
+                    child: Text(
+                      m.id,
+                      style: const TextStyle(
+                        fontFamily: AppTheme.mono,
+                        fontSize: 12.5,
+                        color: AppTheme.textPrimary,
+                      ),
+                    ),
+                  ),
+                  if (m.contextWindow != null)
+                    Padding(
+                      padding: const EdgeInsets.only(right: AppTheme.s12),
+                      child: Text(
+                        'ctx ${m.contextWindow}',
+                        style: const TextStyle(
+                          fontFamily: AppTheme.mono,
+                          fontSize: 11,
+                          color: AppTheme.textMuted,
+                        ),
+                      ),
+                    ),
+                  Text(
+                    m.publisher,
+                    style: const TextStyle(
+                      fontSize: 11.5,
+                      color: AppTheme.textSecondary,
+                    ),
+                  ),
+                  const SizedBox(width: AppTheme.s12),
+                  Pill(
+                    m.isFree ? 'FREE' : '付费/未知',
+                    color: m.isFree ? AppTheme.accent : AppTheme.textMuted,
+                  ),
+                ],
+              ),
+            ),
       ],
-    );
-  }
-
-  static Widget _badge(String text, Color color) {
-    return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
-      decoration: BoxDecoration(
-        color: color.withValues(alpha: 0.15),
-        borderRadius: BorderRadius.circular(12),
-        border: Border.all(color: color.withValues(alpha: 0.5)),
-      ),
-      child: Text(
-        text,
-        style: TextStyle(
-          color: color,
-          fontSize: 12,
-          fontWeight: FontWeight.w700,
-        ),
-      ),
     );
   }
 

@@ -1,0 +1,35 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
+  <title>nim_server</title>
+  <defs>
+    <!-- 深色开发者工具风底渐变,取自 App 主题 surface→bg -->
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#1B2230"/>
+      <stop offset="1" stop-color="#0A0D12"/>
+    </linearGradient>
+    <!-- NVIDIA 绿微光,呼应主题强调色 #76B900 -->
+    <radialGradient id="glow" cx="0.5" cy="0.44" r="0.62">
+      <stop offset="0" stop-color="#76B900" stop-opacity="0.16"/>
+      <stop offset="1" stop-color="#76B900" stop-opacity="0"/>
+    </radialGradient>
+    <!-- 斜笔渐变:上游进、下游出(暗→亮) -->
+    <linearGradient id="flow" x1="0.15" y1="0.1" x2="0.85" y2="0.9">
+      <stop offset="0" stop-color="#5FA500"/>
+      <stop offset="1" stop-color="#A6E22E"/>
+    </linearGradient>
+    <!-- iOS/macOS 风格圆角(macOS 会再自行裁切 squircle) -->
+    <clipPath id="squircle">
+      <rect x="0" y="0" width="1024" height="1024" rx="229"/>
+    </clipPath>
+  </defs>
+
+  <g clip-path="url(#squircle)">
+    <rect x="0" y="0" width="1024" height="1024" fill="url(#bg)"/>
+    <rect x="0" y="0" width="1024" height="1024" fill="url(#glow)"/>
+    <rect x="8" y="8" width="1008" height="1008" rx="222" fill="none" stroke="#FFFFFF" stroke-opacity="0.08" stroke-width="2"/>
+
+    <!-- N 字母:白竖笔 + NVIDIA 绿斜笔(流量通道),端点圆帽与竖笔顶/底圆角重合 -->
+    <rect x="306" y="232" width="96" height="560" rx="48" fill="#E8ECF1"/>
+    <rect x="624" y="232" width="96" height="560" rx="48" fill="#E8ECF1"/>
+    <line x1="354" y1="232" x2="672" y2="792" stroke="url(#flow)" stroke-width="96" stroke-linecap="round"/>
+  </g>
+</svg>

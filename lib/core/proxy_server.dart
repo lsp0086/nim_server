@@ -18,7 +18,8 @@ class ProxyServer {
     required this.upstream,
     required this.log,
     this.modelsProvider,
-  });
+    Map<String, String>? virtualModels,
+  }) : virtualModels = virtualModels ?? <String, String>{};
 
   String host;
   int port;
@@ -29,6 +30,9 @@ class ProxyServer {
 
   /// /v1/models 由外部提供(带免费标记的合并结果)。
   Future<ModelRefreshResult?> Function()? modelsProvider;
+
+  /// 虚拟模型表(别名 → 真实模型),引用传入,界面改动即时生效。
+  final Map<String, String> virtualModels;
 
   HttpServer? _server;
   bool get isRunning => _server != null;
@@ -108,6 +112,11 @@ class ProxyServer {
         return;
       }
 
+      if (path == '/local/virtual-models') {
+        await _json(res, 200, {'virtualModels': virtualModels});
+        return;
+      }
+
       if (path == '/local/free-models') {
         final models = await modelsProvider?.call();
         await _json(res, 200, {
@@ -157,7 +166,9 @@ class ProxyServer {
   }
 
   Future<void> _proxy(HttpRequest req, HttpResponse res, String path) async {
-    final bytes = await _readBody(req);
+    final rawBytes = await _readBody(req);
+    final rewrite = _applyVirtualModel(rawBytes);
+    final bytes = rewrite.bytes;
     final headers = <String, String>{};
     req.headers.forEach((k, v) {
       if (k.toLowerCase() == 'authorization') return;
@@ -189,7 +200,7 @@ class ProxyServer {
     if (isStream) streamRequests++;
 
     final desc =
-        '${req.method} $path -> ${result.status} (key=${result.key.masked}, attempts=$attempts, ${sw.elapsedMilliseconds}ms${isStream ? ', stream' : ''})';
+        '${req.method} $path -> ${result.status} (key=${result.key.masked}, attempts=$attempts, ${sw.elapsedMilliseconds}ms${isStream ? ', stream' : ''}${rewrite.alias == null ? '' : ', 虚拟模型 ${rewrite.alias} → ${virtualModels[rewrite.alias]}'})';
     if (result.status >= 200 && result.status < 300) {
       log.info(desc);
     } else if (result.status == 429) {
@@ -224,6 +235,30 @@ class ProxyServer {
         res.add(result.bodyBytes!);
       }
       await res.close();
+    }
+  }
+
+  /// 请求体里的 model 命中虚拟模型别名时,改写成真实模型 id。
+  /// 返回 (改写后的 body, 命中的别名;未命中别名为 null)。
+  ({List<int> bytes, String? alias}) _applyVirtualModel(List<int> body) {
+    if (body.isEmpty || virtualModels.isEmpty) {
+      return (bytes: body, alias: null);
+    }
+    try {
+      final text = utf8.decode(body);
+      if (!text.contains('"model"')) return (bytes: body, alias: null);
+      final json = jsonDecode(text);
+      if (json is! Map) return (bytes: body, alias: null);
+      final model = json['model'];
+      if (model is! String) return (bytes: body, alias: null);
+      final target = virtualModels[model];
+      if (target == null || target.isEmpty || target == model) {
+        return (bytes: body, alias: null);
+      }
+      json['model'] = target;
+      return (bytes: utf8.encode(jsonEncode(json)), alias: model);
+    } catch (_) {
+      return (bytes: body, alias: null);
     }
   }
 

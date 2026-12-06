@@ -35,7 +35,7 @@ Future<void> main(List<String> args) async {
 
   await AppPaths.ensureDataDirs();
   final config = await AppConfig.load();
-  final keys = keysDir ?? config.keysDir;
+  final keys = keysDir ?? AppPaths.resolveKeysDir(config.keysDir);
   final listenHost = host ?? config.host;
   final listenPort = port ?? config.port;
   final clientKey = apiKey ?? config.apiKey;
@@ -65,12 +65,17 @@ Future<void> main(List<String> args) async {
   final catalog = ModelCatalogService(pool);
   final cached = await catalog.loadCacheFromDisk();
   if (cached != null) modelResult = cached;
+
+  void logModels(String prefix) {
+    final r = modelResult!;
+    final err = r.error == null ? '' : ' (警告: ${r.error})';
+    log.success('$prefix: 免费 ${r.freeCount} / 共 ${r.models.length}$err');
+  }
+
   Future<ModelRefreshResult?> modelsProvider() async {
     if (modelResult == null) {
       modelResult = await catalog.refresh();
-      log.success(
-        '模型清单: 免费 ${modelResult!.freeCount} / 共 ${modelResult!.models.length}',
-      );
+      logModels('模型清单');
     }
     return modelResult;
   }
@@ -78,9 +83,7 @@ Future<void> main(List<String> args) async {
   // 每 60 秒自动刷新免费模型清单
   Timer.periodic(Duration(seconds: config.refreshIntervalSeconds), (_) async {
     modelResult = await catalog.refresh();
-    log.info(
-      '模型清单已刷新: 免费 ${modelResult!.freeCount} / 共 ${modelResult!.models.length}',
-    );
+    logModels('模型清单已刷新');
   });
 
   final server = ProxyServer(
@@ -91,6 +94,7 @@ Future<void> main(List<String> args) async {
     upstream: upstream,
     log: log,
     modelsProvider: modelsProvider,
+    virtualModels: config.virtualModels,
   );
 
   await server.start();

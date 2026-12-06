@@ -1,7 +1,8 @@
 import 'package:flutter/material.dart';
-import 'package:flutter/services.dart';
 
 import '../../services/app_controller.dart';
+import '../../ui/widgets.dart';
+import '../theme.dart';
 
 class ServicePage extends StatefulWidget {
   const ServicePage({super.key, required this.controller});
@@ -38,85 +39,109 @@ class _ServicePageState extends State<ServicePage> {
   @override
   Widget build(BuildContext context) {
     final c = widget.controller;
-    final s = c.server;
-    final stats = s?.stats();
+    final stats = c.server?.stats();
     final req = (stats?['requests'] as Map?)?.cast<String, dynamic>() ?? {};
     final keys = (stats?['keys'] as Map?)?.cast<String, dynamic>() ?? {};
 
     return ListView(
-      padding: const EdgeInsets.all(20),
+      padding: const EdgeInsets.all(AppTheme.s20),
       children: [
         Wrap(
-          spacing: 12,
-          runSpacing: 12,
+          spacing: AppTheme.s12,
+          runSpacing: AppTheme.s12,
           children: [
-            _StatCard(label: '总请求', value: '${req['total'] ?? 0}'),
-            _StatCard(
+            StatTile(
+              label: '总请求',
+              value: '${req['total'] ?? 0}',
+              icon: Icons.swap_vert,
+            ),
+            StatTile(
               label: '成功',
               value: '${req['success'] ?? 0}',
-              color: const Color(0xFF76B900),
+              color: AppTheme.accent,
+              icon: Icons.check_circle_outline,
             ),
-            _StatCard(
+            StatTile(
               label: '失败',
               value: '${req['failed'] ?? 0}',
-              color: const Color(0xFFE5484D),
+              color: AppTheme.danger,
+              icon: Icons.error_outline,
             ),
-            _StatCard(
-              label: '触发过重试的请求',
+            StatTile(
+              label: '触发过重试',
               value: '${req['retried'] ?? 0}',
-              color: const Color(0xFFF5A524),
+              color: AppTheme.warn,
+              icon: Icons.autorenew,
             ),
-            _StatCard(label: '流式请求', value: '${req['stream'] ?? 0}'),
-            _StatCard(
+            StatTile(
+              label: '流式请求',
+              value: '${req['stream'] ?? 0}',
+              icon: Icons.stream,
+            ),
+            StatTile(
               label: '运行时长',
               value: _fmtDuration(stats?['uptimeSeconds'] as int? ?? 0),
+              icon: Icons.timer_outlined,
             ),
-            _StatCard(
+            StatTile(
               label: 'Key 池(可用/总数)',
               value: '${keys['available'] ?? 0} / ${keys['total'] ?? 0}',
+              icon: Icons.vpn_key_outlined,
             ),
-            _StatCard(
+            StatTile(
               label: '429 累计',
-              value: '${(keys['total429'] ?? 0)}',
-              color: const Color(0xFFF5A524),
+              value: '${keys['total429'] ?? 0}',
+              color: AppTheme.warn,
+              icon: Icons.speed,
             ),
           ],
         ),
-        const SizedBox(height: 16),
-        _Card(
-          title: '客户端接入(固定地址 + 固定 Key)',
+        const SizedBox(height: AppTheme.s16),
+        SectionCard(
+          title: '客户端接入',
+          subtitle: '固定地址 + 固定 Key,任何 OpenAI 兼容软件直接填',
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
               const Text(
-                '在任何 OpenAI 兼容软件里按下面填写:',
-                style: TextStyle(color: Color(0xFF8A93A3), fontSize: 12),
+                'Base URL',
+                style: TextStyle(fontSize: 12, color: AppTheme.textSecondary),
               ),
-              const SizedBox(height: 8),
-              _KVRow('Base URL', c.address),
-              _KVRow('API Key', c.config.apiKey),
-              const SizedBox(height: 8),
-              Container(
-                width: double.infinity,
-                padding: const EdgeInsets.all(12),
-                decoration: BoxDecoration(
-                  color: const Color(0xFF0D1117),
-                  borderRadius: BorderRadius.circular(8),
+              MonoValue(c.address, fontSize: 13),
+              const SizedBox(height: AppTheme.s8),
+              const Text(
+                'API Key',
+                style: TextStyle(fontSize: 12, color: AppTheme.textSecondary),
+              ),
+              MonoValue(c.config.apiKey, fontSize: 13),
+              const SizedBox(height: AppTheme.s4),
+              Text(
+                '当前 Switch 指向: ${c.config.switchTarget}',
+                style: const TextStyle(
+                  fontFamily: AppTheme.mono,
+                  fontSize: 11.5,
+                  color: AppTheme.textSecondary,
                 ),
-                child: SelectableText(
-                  'curl ${c.address}/chat/completions \\\n'
-                  '  -H "Authorization: Bearer ${c.config.apiKey}" \\\n'
-                  '  -H "Content-Type: application/json" \\\n'
-                  '  -d \'{"model":"moonshotai/kimi-k3.1-pro","messages":[{"role":"user","content":"hi"}]}\'',
-                  style: const TextStyle(fontFamily: 'monospace', fontSize: 12),
-                ),
+              ),
+              const SizedBox(height: AppTheme.s12),
+              const Text(
+                'curl 示例',
+                style: TextStyle(fontSize: 12, color: AppTheme.textSecondary),
+              ),
+              const SizedBox(height: 6),
+              CodeBlock(
+                'curl ${c.address}/chat/completions \\\n'
+                '  -H "Authorization: Bearer ${c.config.apiKey}" \\\n'
+                '  -H "Content-Type: application/json" \\\n'
+                '  -d \'{"model":"${c.config.switchAlias}","messages":[{"role":"user","content":"hi"}]}\'',
               ),
             ],
           ),
         ),
-        const SizedBox(height: 16),
-        _Card(
+        const SizedBox(height: AppTheme.s16),
+        SectionCard(
           title: '服务设置',
+          subtitle: '端口/地址修改后需重启服务生效',
           child: Column(
             children: [
               Row(
@@ -127,7 +152,7 @@ class _ServicePageState extends State<ServicePage> {
                       decoration: const InputDecoration(labelText: '监听地址'),
                     ),
                   ),
-                  const SizedBox(width: 12),
+                  const SizedBox(width: AppTheme.s12),
                   Expanded(
                     child: TextField(
                       controller: _port,
@@ -137,7 +162,7 @@ class _ServicePageState extends State<ServicePage> {
                   ),
                 ],
               ),
-              const SizedBox(height: 12),
+              const SizedBox(height: AppTheme.s12),
               TextField(
                 controller: _apiKey,
                 obscureText: !_revealKey,
@@ -149,31 +174,41 @@ class _ServicePageState extends State<ServicePage> {
                           ? Icons.visibility_off_outlined
                           : Icons.visibility_outlined,
                     ),
+                    color: AppTheme.textSecondary,
                     onPressed: () => setState(() => _revealKey = !_revealKey),
                   ),
                 ),
               ),
-              const SizedBox(height: 12),
-              SwitchListTile(
-                contentPadding: EdgeInsets.zero,
-                title: const Text('每 60 秒自动拉取免费模型清单'),
-                value: c.config.autoRefreshModels,
-                onChanged: (v) {
-                  setState(() => c.config.autoRefreshModels = v);
-                },
-              ),
-              const Align(
-                alignment: Alignment.centerLeft,
-                child: Text(
-                  '修改端口/地址需重启服务生效',
-                  style: TextStyle(color: Color(0xFF8A93A3), fontSize: 12),
+              const SizedBox(height: AppTheme.s4),
+              Container(
+                decoration: BoxDecoration(
+                  color: AppTheme.surfaceAlt,
+                  borderRadius: BorderRadius.circular(AppTheme.r10),
+                  border: Border.all(color: AppTheme.border),
+                ),
+                child: SwitchListTile(
+                  contentPadding: const EdgeInsets.symmetric(horizontal: 12),
+                  title: const Text(
+                    '每 60 秒自动拉取免费模型清单',
+                    style: TextStyle(fontSize: 13),
+                  ),
+                  subtitle: Text(
+                    '关闭后仅保留手动刷新',
+                    style: TextStyle(
+                      fontSize: 11,
+                      color: AppTheme.textSecondary,
+                    ),
+                  ),
+                  value: c.config.autoRefreshModels,
+                  onChanged: (v) =>
+                      setState(() => c.config.autoRefreshModels = v),
                 ),
               ),
-              const SizedBox(height: 12),
+              const SizedBox(height: AppTheme.s12),
               Align(
                 alignment: Alignment.centerRight,
                 child: FilledButton.icon(
-                  icon: const Icon(Icons.save_outlined),
+                  icon: const Icon(Icons.save_outlined, size: 18),
                   label: const Text('保存设置'),
                   onPressed: () async {
                     final wasRunning = c.serviceRunning;
@@ -206,110 +241,5 @@ class _ServicePageState extends State<ServicePage> {
     if (h > 0) return '${h}h ${m}m';
     if (m > 0) return '${m}m ${s}s';
     return '${s}s';
-  }
-}
-
-class _StatCard extends StatelessWidget {
-  const _StatCard({required this.label, required this.value, this.color});
-
-  final String label;
-  final String value;
-  final Color? color;
-
-  @override
-  Widget build(BuildContext context) {
-    return Container(
-      width: 170,
-      padding: const EdgeInsets.all(14),
-      decoration: BoxDecoration(
-        color: const Color(0xFF191D24),
-        borderRadius: BorderRadius.circular(10),
-        border: Border.all(color: const Color(0xFF2A2F38)),
-      ),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Text(
-            label,
-            style: const TextStyle(color: Color(0xFF8A93A3), fontSize: 12),
-          ),
-          const SizedBox(height: 6),
-          Text(
-            value,
-            style: TextStyle(
-              fontSize: 20,
-              fontWeight: FontWeight.w700,
-              color: color ?? Colors.white,
-            ),
-          ),
-        ],
-      ),
-    );
-  }
-}
-
-class _Card extends StatelessWidget {
-  const _Card({required this.title, required this.child});
-
-  final String title;
-  final Widget child;
-
-  @override
-  Widget build(BuildContext context) {
-    return Container(
-      padding: const EdgeInsets.all(16),
-      decoration: BoxDecoration(
-        color: const Color(0xFF191D24),
-        borderRadius: BorderRadius.circular(10),
-        border: Border.all(color: const Color(0xFF2A2F38)),
-      ),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Text(
-            title,
-            style: const TextStyle(fontSize: 15, fontWeight: FontWeight.w700),
-          ),
-          const SizedBox(height: 12),
-          child,
-        ],
-      ),
-    );
-  }
-}
-
-class _KVRow extends StatelessWidget {
-  const _KVRow(this.k, this.v);
-
-  final String k;
-  final String v;
-
-  @override
-  Widget build(BuildContext context) {
-    return Padding(
-      padding: const EdgeInsets.symmetric(vertical: 4),
-      child: Row(
-        children: [
-          SizedBox(
-            width: 90,
-            child: Text(
-              k,
-              style: const TextStyle(color: Color(0xFF8A93A3), fontSize: 13),
-            ),
-          ),
-          Expanded(
-            child: SelectableText(
-              v,
-              style: const TextStyle(fontFamily: 'monospace', fontSize: 13),
-            ),
-          ),
-          IconButton(
-            icon: const Icon(Icons.copy, size: 16),
-            tooltip: '复制',
-            onPressed: () => Clipboard.setData(ClipboardData(text: v)),
-          ),
-        ],
-      ),
-    );
   }
 }
