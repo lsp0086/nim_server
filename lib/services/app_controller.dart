@@ -51,6 +51,9 @@ class AppController extends ChangeNotifier {
     upstream = NimUpstream(
       pool: pool,
       maxAttempts: config.maxAttempts,
+      retryInterval: Duration(seconds: config.retryIntervalSeconds),
+      switchKeyOnRetry: config.switchKeyOnRetry,
+      maxInFlightPerKey: config.maxInFlightPerKey,
       onAttempt: (attempt, max, msg) => log.info('重试 $attempt/$max: $msg'),
     );
     catalogService = ModelCatalogService(pool);
@@ -68,6 +71,8 @@ class AppController extends ChangeNotifier {
       upstream: upstream,
       log: log,
       modelsProvider: _modelsForServer,
+      maxConcurrentRequests: config.maxConcurrentRequests,
+      streamIdleTimeout: Duration(seconds: config.streamIdleTimeoutSeconds),
       virtualModels: config.virtualModels,
     );
     // keysDir 留空 = 自动探测,不做持久化(见 keysDir 字段注释)
@@ -204,8 +209,14 @@ class AppController extends ChangeNotifier {
     server!
       ..host = config.host
       ..port = config.port
-      ..apiKey = config.apiKey;
-    upstream.maxAttempts = config.maxAttempts;
+      ..apiKey = config.apiKey
+      ..maxConcurrentRequests = config.maxConcurrentRequests
+      ..streamIdleTimeout = Duration(seconds: config.streamIdleTimeoutSeconds);
+    upstream
+      ..maxAttempts = config.maxAttempts
+      ..retryInterval = Duration(seconds: config.retryIntervalSeconds)
+      ..switchKeyOnRetry = config.switchKeyOnRetry
+      ..maxInFlightPerKey = config.maxInFlightPerKey;
   }
 
   void _scheduleRefreshTimer() {

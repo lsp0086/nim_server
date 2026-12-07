@@ -17,6 +17,8 @@ class _ServicePageState extends State<ServicePage> {
   late final TextEditingController _host;
   late final TextEditingController _port;
   late final TextEditingController _apiKey;
+  late final TextEditingController _maxAttempts;
+  late final TextEditingController _retryInterval;
   bool _revealKey = false;
 
   @override
@@ -26,6 +28,8 @@ class _ServicePageState extends State<ServicePage> {
     _host = TextEditingController(text: c.host);
     _port = TextEditingController(text: '${c.port}');
     _apiKey = TextEditingController(text: c.apiKey);
+    _maxAttempts = TextEditingController(text: '${c.maxAttempts}');
+    _retryInterval = TextEditingController(text: '${c.retryIntervalSeconds}');
   }
 
   @override
@@ -33,6 +37,8 @@ class _ServicePageState extends State<ServicePage> {
     _host.dispose();
     _port.dispose();
     _apiKey.dispose();
+    _maxAttempts.dispose();
+    _retryInterval.dispose();
     super.dispose();
   }
 
@@ -42,6 +48,7 @@ class _ServicePageState extends State<ServicePage> {
     final stats = c.server?.stats();
     final req = (stats?['requests'] as Map?)?.cast<String, dynamic>() ?? {};
     final keys = (stats?['keys'] as Map?)?.cast<String, dynamic>() ?? {};
+    final conc = (stats?['concurrency'] as Map?)?.cast<String, dynamic>() ?? {};
 
     return ListView(
       padding: const EdgeInsets.all(AppTheme.s20),
@@ -72,6 +79,11 @@ class _ServicePageState extends State<ServicePage> {
               value: '${req['retried'] ?? 0}',
               color: AppTheme.warn,
               icon: Icons.autorenew,
+            ),
+            StatTile(
+              label: '当前并发',
+              value: '${conc['active'] ?? 0} / ${conc['max'] ?? 0}',
+              icon: Icons.hub_outlined,
             ),
             StatTile(
               label: '流式请求',
@@ -204,6 +216,59 @@ class _ServicePageState extends State<ServicePage> {
                       setState(() => c.config.autoRefreshModels = v),
                 ),
               ),
+              const Divider(height: AppTheme.s20),
+              Row(
+                children: [
+                  Expanded(
+                    child: TextField(
+                      controller: _maxAttempts,
+                      keyboardType: TextInputType.number,
+                      decoration: const InputDecoration(labelText: '重试次数'),
+                    ),
+                  ),
+                  const SizedBox(width: AppTheme.s12),
+                  Expanded(
+                    child: TextField(
+                      controller: _retryInterval,
+                      keyboardType: TextInputType.number,
+                      decoration: const InputDecoration(
+                        labelText: '重试间隔(秒,0 = 立即)',
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+              const SizedBox(height: AppTheme.s4),
+              Container(
+                decoration: BoxDecoration(
+                  color: AppTheme.surfaceAlt,
+                  borderRadius: BorderRadius.circular(AppTheme.r10),
+                  border: Border.all(color: AppTheme.border),
+                ),
+                child: SwitchListTile(
+                  contentPadding: const EdgeInsets.symmetric(horizontal: 12),
+                  title: const Text(
+                    '重试时切换 Key',
+                    style: TextStyle(fontSize: 13),
+                  ),
+                  subtitle: Text(
+                    '关闭后仅 429 限流仍会切换 Key,其余错误用同一 Key 重试',
+                    style: TextStyle(
+                      fontSize: 11,
+                      color: AppTheme.textSecondary,
+                    ),
+                  ),
+                  value: c.config.switchKeyOnRetry,
+                  onChanged: (v) =>
+                      setState(() => c.config.switchKeyOnRetry = v),
+                ),
+              ),
+              const SizedBox(height: AppTheme.s4),
+              Text(
+                '除 200 外一律重试;流式请求在每次重试间隔内持续发送 SSE 心跳,'
+                '对话保活、不会断开。',
+                style: TextStyle(fontSize: 11, color: AppTheme.textSecondary),
+              ),
               const SizedBox(height: AppTheme.s12),
               Align(
                 alignment: Alignment.centerRight,
@@ -216,6 +281,16 @@ class _ServicePageState extends State<ServicePage> {
                     c.config.host = _host.text.trim();
                     if (newPort != null) c.config.port = newPort;
                     c.config.apiKey = _apiKey.text.trim();
+                    final newAttempts = int.tryParse(_maxAttempts.text.trim());
+                    if (newAttempts != null) {
+                      c.config.maxAttempts = newAttempts.clamp(1, 50);
+                    }
+                    final newInterval = int.tryParse(
+                      _retryInterval.text.trim(),
+                    );
+                    if (newInterval != null) {
+                      c.config.retryIntervalSeconds = newInterval.clamp(0, 300);
+                    }
                     c.applyConfigToServer();
                     await c.saveConfig();
                     c.scheduleRefreshTimer();

@@ -4,8 +4,9 @@ NVIDIA NIM 本地代理(Flutter 桌面应用,macOS / Windows / Linux)。
 
 把一堆 NVIDIA API Key(`nvapi-...`)放进私有目录,应用在本地起一个
 **OpenAI 兼容的固定地址服务**:任何软件只要填死地址和固定 Key 就能用,
-后端自动在 Key 池里轮换重试(429 限流 / 401 失效 / 5xx / 超时即换 Key,
-默认最多重试 10 次),并自动拉取 NIM 免费模型(Free Endpoint)清单。
+后端除 200 外一律在 Key 池里轮换重试(重试次数 / 间隔 / 是否换 Key 可配,
+默认最多 10 次、间隔 1 秒,流式请求重试期间心跳保活),
+并自动拉取 NIM 免费模型(Free Endpoint)清单。
 
 ## 功能
 
@@ -14,7 +15,10 @@ NVIDIA NIM 本地代理(Flutter 桌面应用,macOS / Windows / Linux)。
   支持 SSE 流式透传。
 - **Key 池自动轮换**:私有目录加载全部 `nvapi-` Key;
   命中 429 冷却 60s 并立刻换 Key 重试,401/403 冷却 10 分钟,5xx/超时同样轮换;
-  每个请求最多尝试 10 次(可配置)。
+  每个请求最多尝试 10 次(次数、间隔、是否换 Key 均可在「服务设置」配置)。
+- **除 200 外全部重试**:任何非 200 响应与网络异常都会重试到尝试耗尽,
+  不再直接返回给客户端;两次尝试之间的间隔可配,流式请求在重试等待期间
+  持续发送 SSE 心跳,对话保活不断线。
 - **免费模型清单**:每 60 秒自动(或界面手动 / CLI 脚本)拉取
   `build.nvidia.com` 目录中标注 **Free Endpoint**(`nimType` 标签)的模型,
   与上游 `/v1/models` 可调用列表交叉标注,`/v1/models` 返回 `nim_free` 字段。
@@ -201,3 +205,9 @@ test/                     # 核心逻辑单元测试
 - 本仓库**不包含任何 NVIDIA API Key**;Key 私有目录已在 `.gitignore` 排除。
 - 用户数据(`~/.nim_server/`)包含配置与日志,同样不属于仓库内容。
 - 仅供学习/自有账户使用,请遵守 NVIDIA API Trial Terms of Service。
+
+触发条件	处理	代码位置
+429 限流	标记 Key 冷却，始终强制换 Key 重试	nim_upstream.dart#L146-L149
+401/403 鉴权失败	标记 Key 冷却，按设置换 Key 重试(默认换)	nim_upstream.dart#L150-L153
+5xx / 超时 / 网络错误	按设置换 Key 重试(默认换)	nim_upstream.dart#L154-L189
+其他 4xx(含 422)	同样重试到耗尽，不再直接返回	nim_upstream.dart#L158-L163

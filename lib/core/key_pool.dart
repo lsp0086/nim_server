@@ -14,6 +14,10 @@ class KeyInfo {
   int otherError = 0; // 5xx / 网络错误
   DateTime? blockedUntil;
 
+  /// 正在处理中的上游请求数(并发调度用:acquire 优先挑空闲的 Key,
+  /// 请求结束由 KeyPool.release 递减)。
+  int inFlight = 0;
+
   bool get isBlocked {
     final t = blockedUntil;
     return t != null && t.isAfter(DateTime.now());
@@ -57,75 +61,112 @@ class KeyPool {
   int _acquireCount = 0;
 
   /// 从目录递归加载 key 文件(*.txt),返回加载数量。
+  /// 加载期间服务照常运行:先构建新列表,最后一次性替换,
+  /// 避免"先清空再异步填充"的窗口里并发 acquire 看到空池/半张表。
   Future<int> loadFromDir(String dir) async {
     keysDir = dir;
-    keys.clear();
-    loadedFiles = [];
     skippedLines = 0;
     _cursor = 0;
 
+    final newKeys = <KeyInfo>[];
+    final newFiles = <String>[];
+
     final directory = Directory(dir);
-    if (!await directory.exists()) {
-      return 0;
-    }
+    if (await directory.exists()) {
+      final entities = await directory.list(recursive: true).toList();
+      final files =
+          entities
+              .whereType<File>()
+              .where((f) => f.path.toLowerCase().endsWith('.txt'))
+              .toList()
+            ..sort((a, b) => a.path.compareTo(b.path));
 
-    final entities = await directory.list(recursive: true).toList();
-    final files =
-        entities
-            .whereType<File>()
-            .where((f) => f.path.toLowerCase().endsWith('.txt'))
-            .toList()
-          ..sort((a, b) => a.path.compareTo(b.path));
-
-    final seen = <String>{};
-    for (final file in files) {
-      var contributed = 0;
-      try {
-        final lines = const LineSplitter().convert(await file.readAsString());
-        for (final line in lines) {
-          final k = line.trim();
-          if (k.isEmpty || k.startsWith('#')) continue;
-          if (!_isPlausibleKey(k)) {
-            skippedLines++; // 构建产物 / 说明文字等非 key 行
-            continue;
+      final seen = <String>{};
+      for (final file in files) {
+        var contributed = 0;
+        try {
+          final lines = const LineSplitter().convert(await file.readAsString());
+          for (final line in lines) {
+            final k = line.trim();
+            if (k.isEmpty || k.startsWith('#')) continue;
+            if (!_isPlausibleKey(k)) {
+              skippedLines++; // 构建产物 / 说明文字等非 key 行
+              continue;
+            }
+            if (!seen.add(k)) {
+              skippedLines++;
+              continue;
+            }
+            newKeys.add(KeyInfo(k, file.path));
+            contributed++;
           }
-          if (!seen.add(k)) {
-            skippedLines++;
-            continue;
-          }
-          keys.add(KeyInfo(k, file.path));
-          contributed++;
+          if (contributed > 0) newFiles.add(file.path);
+        } catch (_) {
+          skippedLines++;
         }
-        if (contributed > 0) loadedFiles.add(file.path);
-      } catch (_) {
-        skippedLines++;
       }
     }
+
+    // 一次性替换:clear + addAll 之间无 await,单隔离内不会被并发 acquire 打断
+    keys
+      ..clear()
+      ..addAll(newKeys);
+    loadedFiles = newFiles;
     loadedAt = DateTime.now();
     return keys.length;
   }
 
-  /// 轮换取一个未冷却的 Key;全部冷却时返回冷却剩余最少的(仍放行,由上游决定)。
-  KeyInfo? acquire() {
+  /// 轮换取一个 Key。优先级:
+  ///  1. 未冷却 且 在途数 < maxInFlightPerKey(并发下把请求摊到更多 Key);
+  ///  2. 未冷却但在途已满:取在途最少的(Key 少、并发高时仍放行,
+  ///     不因单 Key 上限拒绝服务);
+  ///  3. 全部冷却:取最快恢复的,并列时在途少的优先(仍放行,由上游决定)。
+  KeyInfo? acquire({int maxInFlightPerKey = 1}) {
     if (keys.isEmpty) return null;
     final n = keys.length;
+    KeyInfo? busiest; // 未冷却但在途已满的备选中,在途最少者
     for (var i = 0; i < n; i++) {
       final idx = (_cursor + i) % n;
       final k = keys[idx];
-      if (!k.isBlocked) {
+      if (k.isBlocked) continue;
+      if (k.inFlight < maxInFlightPerKey) {
         _cursor = (idx + 1) % n;
+        k.inFlight++;
         _acquireCount++;
         return k;
       }
+      if (busiest == null || k.inFlight < busiest.inFlight) {
+        busiest = k;
+      }
     }
-    // 全部冷却:取最快恢复的那个
-    keys.sort(
-      (a, b) => (a.blockedUntil ?? DateTime(2000)).compareTo(
-        b.blockedUntil ?? DateTime(2000),
-      ),
-    );
+    if (busiest != null) {
+      _cursor = (keys.indexOf(busiest) + 1) % n;
+      busiest.inFlight++;
+      _acquireCount++;
+      return busiest;
+    }
+    // 全部冷却:取最快恢复的。只读扫描、不排序共享列表(避免打乱轮询顺序)。
+    DateTime until(KeyInfo k) => k.blockedUntil ?? DateTime(2000);
+    KeyInfo? soonest;
+    for (final k in keys) {
+      if (soonest == null) {
+        soonest = k;
+        continue;
+      }
+      final a = until(k);
+      final b = until(soonest);
+      if (a.isBefore(b) || (a == b && k.inFlight < soonest.inFlight)) {
+        soonest = k;
+      }
+    }
+    soonest!.inFlight++;
     _acquireCount++;
-    return keys.first;
+    return soonest;
+  }
+
+  /// 请求结束(无论成功/失败)时调用,递减在途计数,供并发调度。
+  void release(KeyInfo k) {
+    if (k.inFlight > 0) k.inFlight--;
   }
 
   void markOk(KeyInfo k) {
@@ -174,6 +215,7 @@ class KeyPool {
     'loadedAt': loadedAt?.toIso8601String(),
     'skippedLines': skippedLines,
     'acquireCount': _acquireCount,
+    'inFlight': keys.fold(0, (s, k) => s + k.inFlight),
     'totalOk': keys.fold(0, (s, k) => s + k.ok),
     'total429': keys.fold(0, (s, k) => s + k.rateLimited),
     'totalAuth': keys.fold(0, (s, k) => s + k.authError),

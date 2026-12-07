@@ -13,6 +13,11 @@ class AppConfig {
     this.autoRefreshModels = true,
     this.refreshIntervalSeconds = 60,
     this.maxAttempts = 10,
+    this.retryIntervalSeconds = 1,
+    this.switchKeyOnRetry = true,
+    this.maxConcurrentRequests = 64,
+    this.maxInFlightPerKey = 1,
+    this.streamIdleTimeoutSeconds = 120,
     Map<String, String>? virtualModelsInit,
     this.switchAlias = 'nim-switch',
     List<String>? switchOptionsInit,
@@ -37,8 +42,28 @@ class AppConfig {
   bool autoRefreshModels;
   int refreshIntervalSeconds;
 
-  /// 每个请求最多尝试的次数(命中 429/5xx/超时即轮换 Key 重试)。
+  /// 每个请求最多尝试的次数(除 200 外的任何响应/异常都会重试)。
   int maxAttempts;
+
+  /// 两次尝试之间的等待秒数(0 = 立即重试)。等待期间流式请求的
+  /// SSE 心跳照常发送,保活对话。
+  int retryIntervalSeconds;
+
+  /// 重试时是否切换 Key(默认切换)。关闭后仅 429 限流仍强制换 Key,
+  /// 其余错误(401/403/5xx/其他)用同一 Key 重试。
+  bool switchKeyOnRetry;
+
+  /// 并发上限:同时向上游转发的最大请求数(超限排队,等 overloadWaitSeconds
+  /// 后回 429,避免连接/句柄无限增长)。
+  int maxConcurrentRequests;
+
+  /// 同一个 Key 最多同时服务的请求数(把并发负载摊到更多 Key 上)。
+  /// Key 数少于并发数时自动放宽,不会拒绝服务。
+  int maxInFlightPerKey;
+
+  /// 上游流(SSE/分批响应)空闲超时秒数:超过该时长没有新数据即中断转发,
+  /// 防止上游挂死占住连接。
+  int streamIdleTimeoutSeconds;
 
   /// 虚拟模型表:别名 → 真实模型 id。
   /// 请求体里的 model 命中别名时,代理会改写成真实模型再转发,
@@ -78,7 +103,25 @@ class AppConfig {
         config.refreshIntervalSeconds =
             json['refreshIntervalSeconds'] as int? ??
             config.refreshIntervalSeconds;
-        config.maxAttempts = json['maxAttempts'] as int? ?? config.maxAttempts;
+        config.maxAttempts = (json['maxAttempts'] as int? ?? config.maxAttempts)
+            .clamp(1, 50);
+        config.retryIntervalSeconds =
+            (json['retryIntervalSeconds'] as int? ??
+                    config.retryIntervalSeconds)
+                .clamp(0, 300);
+        config.switchKeyOnRetry =
+            json['switchKeyOnRetry'] as bool? ?? config.switchKeyOnRetry;
+        config.maxConcurrentRequests =
+            (json['maxConcurrentRequests'] as int? ??
+                    config.maxConcurrentRequests)
+                .clamp(1, 2000);
+        config.maxInFlightPerKey =
+            (json['maxInFlightPerKey'] as int? ?? config.maxInFlightPerKey)
+                .clamp(1, 64);
+        config.streamIdleTimeoutSeconds =
+            (json['streamIdleTimeoutSeconds'] as int? ??
+                    config.streamIdleTimeoutSeconds)
+                .clamp(10, 3600);
         final vm = json['virtualModels'];
         if (vm is Map) {
           config.virtualModels = vm.map(
@@ -117,6 +160,11 @@ class AppConfig {
         'autoRefreshModels': autoRefreshModels,
         'refreshIntervalSeconds': refreshIntervalSeconds,
         'maxAttempts': maxAttempts,
+        'retryIntervalSeconds': retryIntervalSeconds,
+        'switchKeyOnRetry': switchKeyOnRetry,
+        'maxConcurrentRequests': maxConcurrentRequests,
+        'maxInFlightPerKey': maxInFlightPerKey,
+        'streamIdleTimeoutSeconds': streamIdleTimeoutSeconds,
         'virtualModels': virtualModels,
         'switchAlias': switchAlias,
         'switchOptions': switchOptions,

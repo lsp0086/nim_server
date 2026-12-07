@@ -89,15 +89,19 @@ class ModelRefreshResult {
 
 /// 免费模型清单获取:
 ///  1. 上游 https://integrate.api.nvidia.com/v1/models -> 当前可调用模型
-///  2. build.nvidia.com/models?q=&pageSize=200 的 SSR 数据 -> 每个端点的
-///     labels.nimType 标签("Free Endpoint" 即免费)。
-///  /v1/models 本身没有免费/价格参数,官网目录的 nimType 是唯一权威来源。
+///  2. build.nvidia.com 目录页的 SSR 数据(URL 带 filters=nimType:
+///     nim_type_preview,即页面自带的免费筛选,返回的就是免费端点;
+///     解析出的 nimType 仍作二次校验)。
+///  /v1/models 本身没有免费/价格参数,目录页的免费筛选是权威来源。
 class ModelCatalogService {
   ModelCatalogService(this.pool);
 
   final KeyPool pool;
   ModelRefreshResult? _cache;
-  bool _refreshing = false;
+
+  /// 进行中的刷新:并发 refresh 共享同一次网络请求的结果,
+  /// 不再用轮询等待(旧实现每 200ms 空转一次)。
+  Future<ModelRefreshResult>? _pending;
 
   ModelRefreshResult? get cache => _cache;
 
@@ -158,6 +162,8 @@ class ModelCatalogService {
   }
 
   /// 拉取 build.nvidia.com 目录页(SSR flight 数据)并解析出端点标签。
+  /// filters=nimType:nim_type_preview 是页面自带的"免费"筛选:服务端
+  /// 只返回免费端点(与逐条解析 nimType 自筛的结果完全一致),页面也小一半。
   static Future<List<CatalogEntry>> fetchCatalog({
     Duration timeout = const Duration(seconds: 30),
   }) async {
@@ -166,7 +172,12 @@ class ModelCatalogService {
       ..idleTimeout = const Duration(seconds: 10);
     try {
       final req = await client
-          .getUrl(Uri.parse('https://build.nvidia.com/models?q=&pageSize=200'))
+          .getUrl(
+            Uri.parse(
+              'https://build.nvidia.com/models?q=&pageSize=200'
+              '&filters=nimType%3Anim_type_preview',
+            ),
+          )
           .timeout(timeout);
       req.headers.set(HttpHeaders.userAgentHeader, 'nim_server/1.0');
       final res = await req.close().timeout(timeout);
@@ -179,19 +190,11 @@ class ModelCatalogService {
 
   /// 解析 Next.js SSR flight 数据中的 ENDPOINT 资源与 nimType 标签。
   static List<CatalogEntry> parseCatalogHtml(String html) {
-    final chunkRe = RegExp(
-      r'self\.__next_f\.push\(\[1,"((?:[^"\\]|\\.)*)"\]\)',
-    );
-    final sb = StringBuffer();
-    for (final m in chunkRe.allMatches(html)) {
-      final raw = m.group(1)!;
-      try {
-        sb.write(jsonDecode('"$raw"'));
-      } catch (_) {
-        sb.write(raw);
-      }
-    }
-    final data = sb.toString();
+    // flight chunk 用手工扫描提取,不用正则 `(?:[^"\\]|\\.)*`:
+    // 该"星的交替"结构在超长/畸形片段上会耗尽 irregexp 回溯栈,抛
+    // StackOverflowError(2026-12 实测 build.nvidia.com 页面偶发触发,
+    // 整个目录解析失败 → 免费标记全丢)。扫描严格 O(n),无此风险。
+    final data = _decodeFlightChunks(html);
 
     final entries = <CatalogEntry>[];
     final seen = <String>{};
@@ -224,6 +227,48 @@ class ModelCatalogService {
     return entries;
   }
 
+  /// 提取并解码所有 self.__next_f.push([1,"<json字符串>"]) 的内容。
+  /// 只认"闭合引号 + ])"结尾的完整片段;截断/畸形输入跳过并继续找下一个,
+  /// 语义与原正则一致,但不依赖正则回溯(见 parseCatalogHtml 注释)。
+  static String _decodeFlightChunks(String html) {
+    const marker = 'self.__next_f.push([1,"';
+    final sb = StringBuffer();
+    var from = 0;
+    while (true) {
+      final s = html.indexOf(marker, from);
+      if (s < 0) break;
+      final contentStart = s + marker.length;
+      var i = contentStart;
+      var escaped = false;
+      while (i < html.length) {
+        final c = html[i];
+        if (escaped) {
+          escaped = false;
+        } else if (c == '\\') {
+          escaped = true;
+        } else if (c == '"') {
+          break; // 第一个未转义引号 = JSON 字符串结尾
+        }
+        i++;
+      }
+      if (i + 2 < html.length && html[i + 1] == ']' && html[i + 2] == ')') {
+        final raw = html.substring(contentStart, i);
+        try {
+          sb.write(jsonDecode('"$raw"'));
+        } catch (_) {
+          sb.write(raw); // 无法解码时保留原文(与原实现一致)
+        }
+        from = i + 3;
+      } else {
+        // 引号后不是 ]):放弃这个起点。注意从 s+1 而不是 i+1 重启搜索:
+        // 失败的扫描可能越过了后面的 marker(与旧正则逐个推进的效果一致),
+        // 从 i+1 会漏掉它们。
+        from = s + 1;
+      }
+    }
+    return sb.toString();
+  }
+
   static List<String> _labelValues(String seg, String key) {
     final m = RegExp('"key":"$key","values":\\[([^\\]]*)\\]').firstMatch(seg);
     if (m == null) return [];
@@ -237,106 +282,111 @@ class ModelCatalogService {
 
   /// 拉取上游模型清单并按目录标签标注免费属性。
   /// 上游 429 时自动换 Key(由调用方 KeyPool 处理),失败返回错误信息。
-  Future<ModelRefreshResult> refresh({int maxAttempts = 5}) async {
-    if (_refreshing) {
-      // 已有刷新在进行:等它完成,而不是返回空结果
-      while (_refreshing) {
-        await Future.delayed(const Duration(milliseconds: 200));
-      }
-      return _cache ?? await _emptyResult('刷新未完成');
-    }
-    _refreshing = true;
-    try {
-      // 1. 上游模型清单
-      Map<String, dynamic>? upstream;
-      String? lastErr;
-      for (var attempt = 0; attempt < maxAttempts; attempt++) {
-        final key = pool.acquire();
-        if (key == null) {
-          lastErr = 'Key 池为空,请先在私有目录放置 key 文件';
-          break;
-        }
-        try {
-          final client = HttpClient()
-            ..connectionTimeout = const Duration(seconds: 15)
-            ..idleTimeout = const Duration(seconds: 20);
-          final req = await client
-              .getUrl(Uri.parse('https://integrate.api.nvidia.com/v1/models'))
-              .timeout(const Duration(seconds: 20));
-          req.headers.set(HttpHeaders.authorizationHeader, 'Bearer ${key.key}');
-          final res = await req.close().timeout(const Duration(seconds: 20));
-          final body = await res.transform(utf8.decoder).join();
-          client.close(force: true);
-          if (res.statusCode == 429) {
-            pool.markRateLimited(key, retryAfter: _retryAfter(res));
-            lastErr = '429 限流,已轮换 Key';
-            continue;
-          }
-          if (res.statusCode == 401 || res.statusCode == 403) {
-            pool.markAuthError(key);
-            lastErr = 'Key 鉴权失败,已轮换';
-            continue;
-          }
-          if (res.statusCode >= 500) {
-            pool.markError(key);
-            lastErr = '上游 ${res.statusCode}';
-            continue;
-          }
-          pool.markOk(key);
-          upstream = jsonDecode(body) as Map<String, dynamic>;
-          break;
-        } catch (e) {
-          pool.markError(key);
-          lastErr = '$e';
-        }
-      }
-      if (upstream == null) {
-        return _cache ?? await _emptyResult(lastErr ?? '上游模型拉取失败');
-      }
+  /// 并发安全:多个调用方(定时器 + 手动按钮 + /v1/models)同时触发时,
+  /// 只有第一个真正发起请求,其余共享同一次结果。
+  Future<ModelRefreshResult> refresh({int maxAttempts = 5}) {
+    final pending = _pending;
+    if (pending != null) return pending;
+    final f = _refreshOnce(maxAttempts);
+    _pending = f;
+    // 无论成功失败都解除,让后续刷新可以重新发起
+    f.whenComplete(() {
+      if (identical(_pending, f)) _pending = null;
+    });
+    return f;
+  }
 
-      // 2. 官网目录(免费标记)
-      List<CatalogEntry> catalog = const [];
-      String? catalogErr;
+  Future<ModelRefreshResult> _refreshOnce(int maxAttempts) async {
+    // 1. 上游模型清单
+    Map<String, dynamic>? upstream;
+    String? lastErr;
+    for (var attempt = 0; attempt < maxAttempts; attempt++) {
+      final key = pool.acquire();
+      if (key == null) {
+        lastErr = 'Key 池为空,请先在私有目录放置 key 文件';
+        break;
+      }
+      final client = HttpClient()
+        ..connectionTimeout = const Duration(seconds: 15)
+        ..idleTimeout = const Duration(seconds: 20);
       try {
-        catalog = await fetchCatalog();
-      } catch (e) {
-        catalogErr = '$e';
-      }
-
-      // 3. 合并:名字按 alnum 归一化匹配(nemotron-3_5-embed-8b vs nemotron-3.5-embed-8b)
-      final freeIndex = <String, CatalogEntry>{};
-      for (final c in catalog) {
-        if (c.isFreeEndpoint) {
-          freeIndex.putIfAbsent(_alnum(c.name), () => c);
+        final req = await client
+            .getUrl(Uri.parse('https://integrate.api.nvidia.com/v1/models'))
+            .timeout(const Duration(seconds: 20));
+        req.headers.set(HttpHeaders.authorizationHeader, 'Bearer ${key.key}');
+        final res = await req.close().timeout(const Duration(seconds: 20));
+        final body = await res.transform(utf8.decoder).join();
+        if (res.statusCode == 429) {
+          pool.markRateLimited(key, retryAfter: _retryAfter(res));
+          lastErr = '429 限流,已轮换 Key';
+          continue;
         }
+        if (res.statusCode == 401 || res.statusCode == 403) {
+          pool.markAuthError(key);
+          lastErr = 'Key 鉴权失败,已轮换';
+          continue;
+        }
+        if (res.statusCode >= 500) {
+          pool.markError(key);
+          lastErr = '上游 ${res.statusCode}';
+          continue;
+        }
+        pool.markOk(key);
+        upstream = jsonDecode(body) as Map<String, dynamic>;
+        break;
+      } catch (e) {
+        pool.markError(key);
+        lastErr = '$e';
+      } finally {
+        // 每次都关:旧的实现只在成功路径关闭,异常/重试路径会泄漏连接
+        client.close(force: true);
+        pool.release(key);
       }
-      final models = <NimModel>[];
-      for (final m in upstream['data'] as List) {
-        final j = (m as Map).cast<String, dynamic>();
-        final id = j['id'] as String;
-        final short = id.contains('/') ? id.split('/').last : id;
-        final entry = freeIndex[_alnum(short)];
-        models.add(
-          NimModel.fromUpstream(
-            j,
-            entry != null,
-            (j['owned_by'] as String?) ?? entry?.publisher ?? '',
-          ),
-        );
-      }
-      final result = ModelRefreshResult(
-        models: models,
-        catalogTotal: catalog.length,
-        freeCount: models.where((m) => m.isFree).length,
-        refreshedAt: DateTime.now(),
-        error: catalogErr == null ? null : '目录解析失败:$catalogErr',
-      );
-      _cache = result;
-      await _saveCacheToDisk(result);
-      return result;
-    } finally {
-      _refreshing = false;
     }
+    if (upstream == null) {
+      return _cache ?? await _emptyResult(lastErr ?? '上游模型拉取失败');
+    }
+
+    // 2. 官网目录(免费标记)
+    List<CatalogEntry> catalog = const [];
+    String? catalogErr;
+    try {
+      catalog = await fetchCatalog();
+    } catch (e) {
+      catalogErr = '$e';
+    }
+
+    // 3. 合并:名字按 alnum 归一化匹配(nemotron-3_5-embed-8b vs nemotron-3.5-embed-8b)
+    final freeIndex = <String, CatalogEntry>{};
+    for (final c in catalog) {
+      if (c.isFreeEndpoint) {
+        freeIndex.putIfAbsent(_alnum(c.name), () => c);
+      }
+    }
+    final models = <NimModel>[];
+    for (final m in upstream['data'] as List) {
+      final j = (m as Map).cast<String, dynamic>();
+      final id = j['id'] as String;
+      final short = id.contains('/') ? id.split('/').last : id;
+      final entry = freeIndex[_alnum(short)];
+      models.add(
+        NimModel.fromUpstream(
+          j,
+          entry != null,
+          (j['owned_by'] as String?) ?? entry?.publisher ?? '',
+        ),
+      );
+    }
+    final result = ModelRefreshResult(
+      models: models,
+      catalogTotal: catalog.length,
+      freeCount: models.where((m) => m.isFree).length,
+      refreshedAt: DateTime.now(),
+      error: catalogErr == null ? null : '目录解析失败:$catalogErr',
+    );
+    _cache = result;
+    await _saveCacheToDisk(result);
+    return result;
   }
 
   Future<ModelRefreshResult> _emptyResult(String error) async {

@@ -42,9 +42,12 @@ class LogStore {
       entries.removeRange(0, entries.length - maxEntries);
     }
     _controller.add(entry);
-    // 调试期同步打到控制台(flutter run / IDE 调试台可见),不再只能翻文件
-    // ignore: avoid_print
-    print('${entry.timeText} [${entry.levelText}] ${entry.message}');
+    // 微任务异步打印:stdout 是慢管道(IDE 控制台/| tee)时,同步 print 会阻塞
+    // 请求线程、拖慢 SSE 首字节,推后再输出
+    scheduleMicrotask(() {
+      // ignore: avoid_print
+      print('${entry.timeText} [${entry.levelText}] ${entry.message}');
+    });
     _appendFile(entry);
   }
 

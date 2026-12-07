@@ -40,11 +40,7 @@ Future<void> main(List<String> args) async {
   final listenPort = port ?? config.port;
   final clientKey = apiKey ?? config.apiKey;
 
-  final log = LogStore();
-  log.stream.listen(
-    // ignore: avoid_print
-    (e) => print('${e.timeText} [${e.levelText}] ${e.message}'),
-  );
+  final log = LogStore(); // add() 内部已同步打印,无需再监听打印(会重复输出)
 
   final pool = KeyPool();
   final count = await pool.loadFromDir(keys);
@@ -58,6 +54,9 @@ Future<void> main(List<String> args) async {
   final upstream = NimUpstream(
     pool: pool,
     maxAttempts: config.maxAttempts,
+    retryInterval: Duration(seconds: config.retryIntervalSeconds),
+    switchKeyOnRetry: config.switchKeyOnRetry,
+    maxInFlightPerKey: config.maxInFlightPerKey,
     onAttempt: (attempt, max, msg) => log.info('重试 $attempt/$max: $msg'),
   );
 
@@ -94,6 +93,8 @@ Future<void> main(List<String> args) async {
     upstream: upstream,
     log: log,
     modelsProvider: modelsProvider,
+    maxConcurrentRequests: config.maxConcurrentRequests,
+    streamIdleTimeout: Duration(seconds: config.streamIdleTimeoutSeconds),
     virtualModels: config.virtualModels,
   );
 

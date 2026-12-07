@@ -5,6 +5,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:nim_server/core/config_store.dart';
 import 'package:nim_server/core/key_pool.dart';
 import 'package:nim_server/core/nim_catalog.dart';
+import 'package:nim_server/core/proxy_server.dart';
 
 /// 构造一小段 build.nvidia.com 的 SSR flight 数据作为夹具。
 const catalogFixture = '''
@@ -25,6 +26,36 @@ void main() {
 
       final paid = entries.firstWhere((e) => e.name == 'paid-model');
       expect(paid.isFreeEndpoint, false);
+    });
+
+    test('flight chunk 手工扫描:转义还原 / 截断片段跳过 / 畸形输入不抛', () {
+      // 有效 chunk(含 \u00e9 与 \" 转义)+ 一个没有 ]) 结尾的截断片段 +
+      // 最后一个有效 chunk
+      const mixed = '''
+prefix garbage
+self.__next_f.push([1,"{\\"resourceType\\":\\"ENDPOINT\\",\\"name\\":\\"esc\\u00e9-model\\",\\"labels\\":[{\\"key\\":\\"nimType\\",\\"values\\":[\\"Free Endpoint\\"]}]}"])
+noise self.__next_f.push([1,"truncated fragment without closing
+self.__next_f.push([1,"{\\"resourceType\\":\\"ENDPOINT\\",\\"name\\":\\"after-truncation\\",\\"labels\\":[]}"])
+''';
+      final entries = ModelCatalogService.parseCatalogHtml(mixed);
+      expect(entries.map((e) => e.name), ['escé-model', 'after-truncation']);
+      final free = entries.firstWhere((e) => e.name == 'esc\u00e9-model');
+      expect(free.isFreeEndpoint, true);
+    });
+
+    test('超长未闭合片段不抛 StackOverflow(旧的正则提取会炸)', () {
+      // 200 万个字符的未闭合片段 + 其后一个正常 chunk。
+      // 旧实现的正则 `(?:[^"\\]|\\.)*` 在畸形输入上会耗尽回溯栈。
+      final html = [
+        'x' * 100_000,
+        'self.__next_f.push([1,"',
+        'a' * 2_000_000,
+        'self.__next_f.push([1,"{\\"resourceType\\":\\"ENDPOINT\\",\\"name\\":\\"survivor\\",\\"labels\\":[]}"])',
+      ].join();
+      final sw = Stopwatch()..start();
+      final entries = ModelCatalogService.parseCatalogHtml(html);
+      expect(entries.map((e) => e.name), ['survivor']);
+      expect(sw.elapsedMilliseconds, lessThan(2000));
     });
   });
 
@@ -63,6 +94,126 @@ void main() {
       final pool = KeyPool();
       expect(await pool.loadFromDir('/nonexistent/keys'), 0);
     });
+
+    test('并发:acquire 优先空闲 Key,全忙时放宽并记 inFlight', () async {
+      final dir = await Directory.systemTemp.createTemp('nim_keys_conc');
+      try {
+        await File('${dir.path}/a.txt').writeAsString(
+          'nvapi-aaaa11112222333344\nnvapi-bbbb55556666777788\n',
+        );
+        final pool = KeyPool();
+        await pool.loadFromDir(dir.path);
+
+        final k1 = pool.acquire(maxInFlightPerKey: 1)!;
+        final k2 = pool.acquire(maxInFlightPerKey: 1)!;
+        expect(k1.key, isNot(k2.key));
+        expect(k1.inFlight, 1);
+        expect(k2.inFlight, 1);
+        expect(pool.stats()['inFlight'], 2);
+
+        // 两个 Key 都在途:第 3 个请求放宽到"在途最少"(不会拒绝服务)
+        final k3 = pool.acquire(maxInFlightPerKey: 1)!;
+        expect(k3.key, k1.key); // 都在途,取轮询序里先到的那个
+        expect(k3.inFlight, 2);
+
+        // k3 就是重复在途的那个 Key;两次 release 后在途归零,重新变成空闲优先进
+        pool.release(k1);
+        pool.release(k3);
+        expect(k3.inFlight, 0);
+        final k4 = pool.acquire(maxInFlightPerKey: 1)!;
+        expect(k4.key, k1.key);
+        expect(k4.inFlight, 1);
+      } finally {
+        await dir.delete(recursive: true);
+      }
+    });
+
+    test('并发:全部冷却时放行最快恢复的 Key', () async {
+      final dir = await Directory.systemTemp.createTemp('nim_keys_cool');
+      try {
+        await File('${dir.path}/a.txt').writeAsString(
+          'nvapi-aaaa11112222333344\nnvapi-bbbb55556666777788\n',
+        );
+        final pool = KeyPool();
+        await pool.loadFromDir(dir.path);
+        pool.markRateLimited(pool.keys[0]); // 60s
+        pool.markAuthError(pool.keys[1]); // 10 分钟
+        expect(pool.blockedCount, 2);
+
+        // 仍返回一个 Key(最快恢复的是 60s 那个),由上游决定最终成败
+        final k = pool.acquire()!;
+        expect(k.key, pool.keys[0].key);
+        expect(k.inFlight, 1);
+      } finally {
+        await dir.delete(recursive: true);
+      }
+    });
+
+    test('并发:重载是原子替换,不会出现空池中间态', () async {
+      final dirA = await Directory.systemTemp.createTemp('nim_keys_ra');
+      final dirB = await Directory.systemTemp.createTemp('nim_keys_rb');
+      try {
+        await File('${dirA.path}/a.txt').writeAsString(
+          'nvapi-aaaa11112222333344\nnvapi-bbbb55556666777788\n',
+        );
+        await File('${dirB.path}/b.txt').writeAsString(
+          'nvapi-cccc9999000011112222\n',
+        );
+        final pool = KeyPool();
+        expect(await pool.loadFromDir(dirA.path), 2);
+
+        // 重载中持有旧 Key 引用:旧对象仍可用(markOk 不抛异常),
+        // 新 acquire 走新列表
+        final old = pool.acquire()!;
+        expect(await pool.loadFromDir(dirB.path), 1);
+        expect(pool.keys.single.key, 'nvapi-cccc9999000011112222');
+        pool.markOk(old);
+        final fresh = pool.acquire()!;
+        expect(fresh.key, isNot(old.key));
+        expect(fresh.inFlight, 1);
+
+        // 重载到空目录:一次性替换为空,不留半张表
+        expect(await pool.loadFromDir('/nonexistent/keys'), 0);
+        expect(pool.keys, isEmpty);
+        expect(pool.acquire(), isNull);
+      } finally {
+        await dirA.delete(recursive: true);
+        await dirB.delete(recursive: true);
+      }
+    });
+  });
+
+  group('RequestGate(全局并发闸门)', () {
+    test('超限排队、释放后 FIFO 放行、超时明确拒绝', () async {
+      final gate = RequestGate(2);
+      expect(await gate.acquire(), true);
+      expect(await gate.acquire(), true);
+      expect(gate.active, 2);
+      expect(gate.waiting, 0);
+
+      final third = gate.acquire();
+      final fourth = gate.acquire();
+      await Future<void>.delayed(const Duration(milliseconds: 10));
+      expect(gate.waiting, 2);
+
+      gate.release(); // 放行 third
+      await Future<void>.delayed(const Duration(milliseconds: 10));
+      expect(await third, true);
+      expect(gate.active, 2);
+      expect(gate.waiting, 1);
+
+      // 超时:不占用名额,直接返回 false(调用方回 429)
+      final t0 = DateTime.now();
+      expect(await gate.acquire(wait: const Duration(milliseconds: 60)), false);
+      expect(DateTime.now().difference(t0).inMilliseconds, greaterThanOrEqualTo(50));
+      expect(gate.active, 2);
+
+      gate.release(); // 放行 fourth
+      expect(await fourth, true);
+      gate.release();
+      gate.release();
+      expect(gate.active, 0);
+    });
   });
 
   group('AppConfig', () {
@@ -73,6 +224,9 @@ void main() {
       expect(c.apiKey.startsWith('sk-'), true);
       expect(c.maxAttempts, 10);
       expect(c.refreshIntervalSeconds, 60);
+      expect(c.maxConcurrentRequests, 64);
+      expect(c.maxInFlightPerKey, 1);
+      expect(c.streamIdleTimeoutSeconds, 120);
     });
 
     test('虚拟模型 / Switch 默认与翻转', () {
