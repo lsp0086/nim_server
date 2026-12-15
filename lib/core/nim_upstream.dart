@@ -5,17 +5,78 @@ import 'dart:typed_data';
 
 import 'key_pool.dart';
 
+/// 取消信号:客户端断开(如心跳写失败)或服务停止时触发,
+/// 让 [NimUpstream.send] 立即中断重试等待与在途上游请求,
+/// 不再继续消耗 Key 和上游配额。
+///
+/// 触发方式:
+///  - [onCancel] 注册的回调(在途 HttpClientRequest 的 abort)同步执行;
+///  - [wait] 可被取消提前打断(用于重试间隔);
+///  - 发送循环在每次尝试前检查 [isCancelled]。
+class RequestCancellation {
+  bool _cancelled = false;
+  String? _reason;
+  final Completer<void> _done = Completer<void>();
+  final List<void Function()> _listeners = <void Function()>[];
+
+  bool get isCancelled => _cancelled;
+
+  /// 取消原因(日志用),未取消时为 null。
+  String? get reason => _reason;
+
+  Future<void> get whenCancelled => _done.future;
+
+  /// 注册取消回调;若已经取消,立即执行一次。
+  void onCancel(void Function() fn) {
+    if (_cancelled) {
+      fn();
+      return;
+    }
+    _listeners.add(fn);
+  }
+
+  void removeOnCancel(void Function() fn) => _listeners.remove(fn);
+
+  /// 触发取消(幂等)。回调异常不影响其他监听者。
+  void cancel([String? reason]) {
+    if (_cancelled) return;
+    _cancelled = true;
+    _reason = reason;
+    final listeners = List<void Function()>.of(_listeners);
+    _listeners.clear();
+    for (final fn in listeners) {
+      try {
+        fn();
+      } catch (_) {
+        // 单个回调失败(如连接已关闭)不影响取消流程
+      }
+    }
+    _done.complete();
+  }
+
+  /// 可被取消提前打断的等待。
+  Future<void> wait(Duration d) {
+    if (_cancelled || d <= Duration.zero) return Future<void>.value();
+    return Future.any<void>([Future<void>.delayed(d), _done.future]);
+  }
+}
+
 /// 一次上游调用的结果。stream 非空时表示 2xx 响应已拿到响应头、
 /// body 尚未消费(调用方逐块透传给客户端,SSE 与非 SSE 同路)。
 /// attempts 是本次 send 实际发生的上游尝试次数——每个请求独有,
 /// 并发下不会互相覆盖(旧实现用共享实例字段,日志/统计会串号)。
 class UpstreamResult {
-  UpstreamResult.ok(this.attempts, HttpClientResponse res, this.key)
-    : response = res,
-      status = res.statusCode,
-      headers = res.headers,
-      stream = res,
-      bodyBytes = null;
+  UpstreamResult.ok(
+    this.attempts,
+    HttpClientResponse res,
+    this.key, {
+    this.request,
+    this.detachCancel,
+  }) : response = res,
+       status = res.statusCode,
+       headers = res.headers,
+       stream = res,
+       bodyBytes = null;
 
   UpstreamResult.error(
     this.attempts,
@@ -25,6 +86,8 @@ class UpstreamResult {
     this.headers,
     this.response,
     this.stream,
+    this.request,
+    this.detachCancel,
   });
 
   final int attempts;
@@ -34,6 +97,12 @@ class UpstreamResult {
   final List<int>? bodyBytes;
   final HttpHeaders? headers;
   final KeyInfo key;
+
+  /// 产生该结果的在途上游请求(ok 时非空,响应体消费期间仍可被取消中断)。
+  final HttpClientRequest? request;
+
+  /// 解除取消监听(响应流消费完成后调用,避免监听器残留)。
+  final void Function()? detachCancel;
 }
 
 typedef AttemptLogger =
@@ -79,7 +148,9 @@ class NimUpstream {
   final String upstreamOrigin;
   static const upstreamOriginDefault = 'https://integrate.api.nvidia.com';
 
-  final _client = HttpClient()
+  HttpClient _client = _createClient();
+
+  static HttpClient _createClient() => HttpClient()
     // 空闲连接主动断开,避免复用到上游已关闭的 keep-alive 连接
     //(复用半死连接会让相邻两次并发请求各浪费一次重试)。
     ..idleTimeout = const Duration(seconds: 60);
@@ -88,13 +159,21 @@ class NimUpstream {
   /// 状态(429/401/403/5xx/其他 4xx)与网络异常都会按 [maxAttempts] 重试,
   /// 期间每次间隔 [retryInterval](流式请求由代理侧心跳保活),
   /// 直到拿到 2xx 或尝试耗尽——失败不再"直接返回",而是重试到底。
+  ///
+  /// [cancel] 非空时,取消会立即中断重试等待与在途上游请求
+  ///(返回 status=499 的结果),用于客户端断开 / 服务停止。
   Future<UpstreamResult> send({
     required String method,
     required String path,
     required Map<String, String> headers,
     List<int>? body,
     bool stream = false,
+    int? attemptLimit,
+    RequestCancellation? cancel,
   }) async {
+    // 本次调用允许的最大尝试次数。代理侧中途重开上游流时会把"剩余预算"
+    // 传进来,保证一个客户端请求的总尝试次数仍受"重试次数"配置约束。
+    final limit = (attemptLimit ?? maxAttempts).clamp(1, maxAttempts);
     String lastError = 'no attempts';
     int lastStatus = 503;
     List<int>? lastErrorBody;
@@ -111,7 +190,9 @@ class NimUpstream {
       }
     }
 
-    for (var attempt = 1; attempt <= maxAttempts; attempt++) {
+    for (var attempt = 1; attempt <= limit; attempt++) {
+      // 已取消(客户端断开/服务停止):不再发起新的上游尝试
+      if (cancel?.isCancelled ?? false) break;
       attempts = attempt;
       final key = holding
           ? heldKey!
@@ -126,18 +207,41 @@ class NimUpstream {
       }
       heldKey = key;
       holding = true;
+
+      HttpClientRequest? request;
+      // 取消时立刻 abort 在途请求(响应流也会随之中断)
+      void abortRequest() {
+        try {
+          request?.abort();
+        } catch (_) {
+          // 请求已结束/已关闭,忽略
+        }
+      }
+
+      var keepAbortListener = false;
       try {
         final uri = Uri.parse('$upstreamOrigin$path');
-        final req = await _client.openUrl(method, uri).timeout(connectTimeout);
-        _applyHeaders(req, headers, key.key);
-        if (body != null && body.isNotEmpty) req.add(body);
-        final res = await req.close().timeout(readTimeout);
+        request = await _client.openUrl(method, uri).timeout(connectTimeout);
+        if (cancel?.isCancelled ?? false) break; // 连接建立期间被取消
+        cancel?.onCancel(abortRequest);
+        _applyHeaders(request, headers, key.key);
+        if (body != null && body.isNotEmpty) request.add(body);
+        final res = await request.close().timeout(readTimeout);
 
         // 2xx:一律流式透传(非 SSE 也边收边转发,省内存、降首字节延迟)
         if (res.statusCode >= 200 && res.statusCode < 300) {
           pool.markOk(key);
           dropHeld();
-          return UpstreamResult.ok(attempts, res, key);
+          keepAbortListener = true; // 响应体消费期间仍需可取消
+          return UpstreamResult.ok(
+            attempts,
+            res,
+            key,
+            request: request,
+            detachCancel: cancel == null
+                ? null
+                : () => cancel.removeOnCancel(abortRequest),
+          );
         }
 
         // 非 2xx:读掉错误体后按策略决定换不换 Key,间隔 retryInterval 再试
@@ -162,47 +266,67 @@ class NimUpstream {
           lastError = '上游 ${res.statusCode},$_switchMsg';
           if (switchKeyOnRetry) dropHeld();
         }
-        onAttempt?.call(attempt, maxAttempts, '$lastError (${key.masked})');
+        onAttempt?.call(attempt, limit, '$lastError (${key.masked})');
       } on TimeoutException catch (_) {
+        if (cancel?.isCancelled ?? false) break; // 取消导致的 abort 不算 Key 的错
         pool.markError(key);
         lastStatus = 504;
         lastError = '上游超时,$_switchMsg';
         if (switchKeyOnRetry) dropHeld();
-        onAttempt?.call(attempt, maxAttempts, '$lastError (${key.masked})');
+        onAttempt?.call(attempt, limit, '$lastError (${key.masked})');
       } on SocketException catch (_) {
+        if (cancel?.isCancelled ?? false) break;
         pool.markError(key);
         lastStatus = 502;
         lastError = '网络错误,$_switchMsg';
         if (switchKeyOnRetry) dropHeld();
-        onAttempt?.call(attempt, maxAttempts, '$lastError (${key.masked})');
+        onAttempt?.call(attempt, limit, '$lastError (${key.masked})');
       } on HandshakeException catch (_) {
+        if (cancel?.isCancelled ?? false) break;
         pool.markError(key);
         lastStatus = 502;
         lastError = 'TLS 握手失败,$_switchMsg';
         if (switchKeyOnRetry) dropHeld();
-        onAttempt?.call(attempt, maxAttempts, '$lastError (${key.masked})');
+        onAttempt?.call(attempt, limit, '$lastError (${key.masked})');
       } catch (e) {
+        if (cancel?.isCancelled ?? false) break;
         pool.markError(key);
         lastStatus = 500;
         lastError = '异常:$e';
         if (switchKeyOnRetry) dropHeld();
-        onAttempt?.call(attempt, maxAttempts, '$lastError (${key.masked})');
+        onAttempt?.call(attempt, limit, '$lastError (${key.masked})');
+      } finally {
+        if (!keepAbortListener) cancel?.removeOnCancel(abortRequest);
       }
 
-      // 重试间隔:等待期间流式请求的 SSE 心跳照常发送,保活对话
-      if (attempt < maxAttempts && retryInterval > Duration.zero) {
-        await Future<void>.delayed(retryInterval);
+      // 重试间隔:等待期间流式请求的 SSE 心跳照常发送,保活对话。
+      // 取消(客户端断开/服务停止)可提前结束等待,不再继续重试。
+      if (attempt < limit && retryInterval > Duration.zero) {
+        await (cancel?.wait(retryInterval) ??
+            Future<void>.delayed(retryInterval));
       }
     }
     dropHeld();
+    if (cancel?.isCancelled ?? false) {
+      return UpstreamResult.error(
+        attempts,
+        499,
+        utf8Of({
+          'error': {
+            'message': 'request cancelled: ${cancel!.reason ?? 'client gone'}',
+            'type': 'cancelled',
+          },
+        }),
+        _dummyKey(),
+      );
+    }
     return UpstreamResult.error(
       attempts,
       lastStatus,
       lastErrorBody ??
           utf8Of({
             'error': {
-              'message':
-                  'upstream failed after $maxAttempts attempts: $lastError',
+              'message': 'upstream failed after $limit attempts: $lastError',
               'type': 'upstream_error',
             },
           }),
@@ -259,4 +383,16 @@ class NimUpstream {
   static KeyInfo _dummyKey() => KeyInfo('(pool-empty)', '');
 
   void close() => _client.close(force: true);
+
+  /// 强制终止所有在途上游连接(含仍在建立中的连接),随后换一个新的
+  /// HttpClient——服务停止时调用,保证没有残留连接拖住进程;服务
+  /// 再次启动时上游客户端照常可用。
+  void abortAll() {
+    try {
+      _client.close(force: true);
+    } catch (_) {
+      // 已关闭等异常忽略
+    }
+    _client = _createClient();
+  }
 }

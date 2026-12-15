@@ -264,9 +264,35 @@ class _ServicePageState extends State<ServicePage> {
                 ),
               ),
               const SizedBox(height: AppTheme.s4),
+              Container(
+                decoration: BoxDecoration(
+                  color: AppTheme.surfaceAlt,
+                  borderRadius: BorderRadius.circular(AppTheme.r10),
+                  border: Border.all(color: AppTheme.border),
+                ),
+                child: SwitchListTile(
+                  contentPadding: const EdgeInsets.symmetric(horizontal: 12),
+                  title: const Text('自动续流', style: TextStyle(fontSize: 13)),
+                  subtitle: Text(
+                    '模型收尾(无工具调用)时不再问用户,改由 AI 连审 3 轮;'
+                    '判未完成自动续跑(最多 2 轮)',
+                    style: TextStyle(
+                      fontSize: 11,
+                      color: AppTheme.textSecondary,
+                    ),
+                  ),
+                  value: c.config.autoContinueStream,
+                  onChanged: (v) =>
+                      setState(() => c.config.autoContinueStream = v),
+                ),
+              ),
+              const SizedBox(height: AppTheme.s4),
               Text(
-                '除 200 外一律重试;流式请求在每次重试间隔内持续发送 SSE 心跳,'
-                '对话保活、不会断开。',
+                '除 200 外一律重试;流式请求从进入代理到交互完成全程发送 SSE '
+                '等待帧(排队期间也不间断),上游假死/断流时只重开上游连接、'
+                '客户端对话不断(可能重复已输出片段);模型复读/同工具连调会'
+                '掐断上游并带纠偏提示重开一次;客户端声明提问工具时,收尾会'
+                '改问「任务是否已完成」,用户选已完成则下一轮直接终结。',
                 style: TextStyle(fontSize: 11, color: AppTheme.textSecondary),
               ),
               const SizedBox(height: AppTheme.s12),

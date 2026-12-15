@@ -3,6 +3,11 @@ import FlutterMacOS
 
 class MainFlutterWindow: NSWindow {
   private var keyDownMonitor: Any?
+  private var windowChannel: FlutterMethodChannel?
+  /// 服务是否在运行（由 Dart 侧随状态变化经 MethodChannel 同步）。
+  private var serviceRunning = false
+  /// Dart 侧确认“停止服务并退出”后置位，放行随后的 performClose。
+  private var allowClose = false
 
   override func awakeFromNib() {
     let flutterViewController = FlutterViewController()
@@ -14,6 +19,40 @@ class MainFlutterWindow: NSWindow {
 
     super.awakeFromNib()
     installEditShortcutMonitor()
+    installCloseGuard(flutterViewController)
+  }
+
+  // MARK: - 关闭拦截（服务运行中先弹窗确认）
+  //
+  // 窗口红点关闭走 windowShouldClose（delegate 在窗口真正关闭之前回调）；
+  // 不用 Flutter 的 AppLifecycleListener.onExitRequested——macOS 上它发生在
+  // 窗口已关闭之后的终止请求阶段，取消时窗口已经没了。
+  // 这里只拦截「关闭窗口」；Cmd+Q / 菜单退出不走 windowShouldClose，不在拦截范围。
+  private func installCloseGuard(_ flutterViewController: FlutterViewController) {
+    delegate = self
+    let channel = FlutterMethodChannel(
+      name: "nim_server/window",
+      binaryMessenger: flutterViewController.engine.binaryMessenger)
+    channel.setMethodCallHandler { [weak self] call, result in
+      guard let self else {
+        result(nil)
+        return
+      }
+      switch call.method {
+      case "setServiceRunning":
+        self.serviceRunning = (call.arguments as? Bool) ?? false
+        result(nil)
+      case "closeWindow":
+        // 用户已确认退出：放行关闭，窗口关闭后由
+        // applicationShouldTerminateAfterLastWindowClosed 结束进程。
+        self.allowClose = true
+        self.performClose(nil)
+        result(nil)
+      default:
+        result(FlutterMethodNotImplemented)
+      }
+    }
+    windowChannel = channel
   }
 
   // MARK: - 输入框复制/剪切/粘贴/全选（Cmd+C/X/V/A）
@@ -181,5 +220,14 @@ class MainFlutterWindow: NSWindow {
     pasteboard.clearContents()
     pasteboard.setString(text, forType: .string)
     return true
+  }
+}
+
+extension MainFlutterWindow: NSWindowDelegate {
+  func windowShouldClose(_ sender: NSWindow) -> Bool {
+    if allowClose || !serviceRunning { return true }
+    // 交给 Dart 弹确认框；本次关闭被阻止，窗口保持打开。
+    windowChannel?.invokeMethod("closeRequested", arguments: nil)
+    return false
   }
 }

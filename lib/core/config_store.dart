@@ -18,6 +18,7 @@ class AppConfig {
     this.maxConcurrentRequests = 64,
     this.maxInFlightPerKey = 1,
     this.streamIdleTimeoutSeconds = 120,
+    this.autoContinueStream = false,
     Map<String, String>? virtualModelsInit,
     this.switchAlias = 'nim-switch',
     List<String>? switchOptionsInit,
@@ -64,6 +65,10 @@ class AppConfig {
   /// 上游流(SSE/分批响应)空闲超时秒数:超过该时长没有新数据即中断转发,
   /// 防止上游挂死占住连接。
   int streamIdleTimeoutSeconds;
+
+  /// 自动续流:流式收尾不再弹用户确认(假审批),改由 AI 连审 3 轮;
+  /// 任一轮判未完成直接续跑拼接,三轮全过才收尾。
+  bool autoContinueStream;
 
   /// 虚拟模型表:别名 → 真实模型 id。
   /// 请求体里的 model 命中别名时,代理会改写成真实模型再转发,
@@ -122,6 +127,8 @@ class AppConfig {
             (json['streamIdleTimeoutSeconds'] as int? ??
                     config.streamIdleTimeoutSeconds)
                 .clamp(10, 3600);
+        config.autoContinueStream =
+            json['autoContinueStream'] as bool? ?? config.autoContinueStream;
         final vm = json['virtualModels'];
         if (vm is Map) {
           config.virtualModels = vm.map(
@@ -165,6 +172,7 @@ class AppConfig {
         'maxConcurrentRequests': maxConcurrentRequests,
         'maxInFlightPerKey': maxInFlightPerKey,
         'streamIdleTimeoutSeconds': streamIdleTimeoutSeconds,
+        'autoContinueStream': autoContinueStream,
         'virtualModels': virtualModels,
         'switchAlias': switchAlias,
         'switchOptions': switchOptions,

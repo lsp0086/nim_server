@@ -7,6 +7,7 @@ import 'key_pool.dart';
 import 'log_store.dart';
 import 'nim_catalog.dart';
 import 'nim_upstream.dart';
+import 'sse_monitor.dart';
 
 /// 极简并发闸门:Dart 单隔离无信号量原语,用计数器 + FIFO 等待队列实现。
 /// 限制同时向上游发起的请求数,超限时排队等待;等待超过 wait 仍未准入的
@@ -52,6 +53,55 @@ class RequestGate {
   }
 }
 
+/// 单个客户端请求的会话。客户端断开(心跳/回写失败、res.done 报错)与
+/// 服务停止都会触发取消,让上游重试等待/在途流立即停下。
+class _ClientSession {
+  _ClientSession(this.label);
+
+  final String label;
+  final RequestCancellation cancel = RequestCancellation();
+  final Completer<void> done = Completer<void>();
+
+  bool get isCancelled => cancel.isCancelled;
+  Future<void> get whenCancelled => cancel.whenCancelled;
+  String get reason => cancel.reason ?? '请求已取消';
+
+  void abort(String reason) => cancel.cancel(reason);
+
+  void finish() {
+    if (!done.isCompleted) done.complete();
+  }
+}
+
+/// 请求体里与流语义相关的信息(解析失败时为 null)。
+class _RequestMeta {
+  _RequestMeta({
+    required this.json,
+    required this.model,
+    required this.toolCount,
+    required this.askTool,
+  });
+
+  final Map<String, dynamic>? json;
+  final String model;
+  final int toolCount;
+
+  /// 客户端声明的「提问」工具名(如 Trae 的 AskUserQuestion),流中断时
+  /// 可以伪造一次工具调用,把「任务是否已完成」问给用户。
+  final String? askTool;
+}
+
+/// 一段上游流的转发状态:监视器 + 被扣住的收尾事件 + 其后的残余事件。
+class _StreamSegment {
+  _StreamSegment(this.monitor);
+
+  final OpenAiStreamMonitor monitor;
+  String? heldEvent;
+  final List<String> after = <String>[];
+
+  bool get held => heldEvent != null;
+}
+
 /// 本地代理服务:对外固定地址 + 固定 API Key,对内轮换 NVIDIA Key 重试。
 class ProxyServer {
   ProxyServer({
@@ -64,7 +114,8 @@ class ProxyServer {
     this.modelsProvider,
     int maxConcurrentRequests = 64,
     this.streamIdleTimeout = const Duration(seconds: 120),
-    this.streamKeepaliveInterval = const Duration(seconds: 15),
+    this.streamKeepaliveInterval = const Duration(seconds: 2),
+    this.autoContinueStream = false,
     Map<String, String>? virtualModels,
   }) : _gate = RequestGate(maxConcurrentRequests.clamp(1, 2000)),
        _maxConcurrentRequests = maxConcurrentRequests.clamp(1, 2000),
@@ -83,6 +134,10 @@ class ProxyServer {
   /// 虚拟模型表(别名 → 真实模型),引用传入,界面改动即时生效。
   final Map<String, String> virtualModels;
 
+  /// 自动续流:流式收尾不再弹用户确认(假审批),改由 AI 连审 3 轮;
+  /// 任一轮判未完成就自动续跑拼接(最多 2 轮),三轮全过才收尾。
+  bool autoContinueStream;
+
   final RequestGate _gate;
   int _overloadRejected = 0;
 
@@ -96,8 +151,9 @@ class ProxyServer {
     _gate.limit = _maxConcurrentRequests;
   }
 
-  /// 上游流(SSE/分批响应)空闲超过该时长没有新数据即中断转发,
-  /// 防止上游挂死在半途占住连接。默认 120s。
+  /// 上游流(SSE/分批响应)空闲超过该时长没有新数据即视为"假死":
+  /// 只丢弃该上游连接并原样重开新流(新内容继续追加),客户端连接
+  /// 始终不断、由心跳保活。默认 120s;设为 Duration.zero 关闭判定。
   Duration streamIdleTimeout = const Duration(seconds: 120);
 
   /// 流式响应的"虚假心跳"间隔:超过该时长没有向客户端写出任何字节时,
@@ -105,14 +161,25 @@ class ProxyServer {
   /// 上游还在换 Key 重试 / 模型排队 / 长思考首字节迟迟不来时,客户端
   /// 也能持续收到字节,读超时被反复重置,IDE 才会继续等而不是断开。
   /// 仅对 stream 请求生效(非流式注入字节会破坏 JSON body)。设为
-  /// Duration.zero 关闭。
-  Duration streamKeepaliveInterval = const Duration(seconds: 15);
+  /// Duration.zero 关闭。2s 一次:部分客户端(如 Trae 自定义模型)按
+  /// 「最近一次收到数据」计读空闲超时,间隔太大仍会被判断流。
+  Duration streamKeepaliveInterval = const Duration(seconds: 2);
 
   /// 并发已满时单个请求的排队等待秒数,超过则明确回 429(快速失败)。
   int overloadWaitSeconds = 20;
 
+  /// 单次 SSE 写 + flush 的最长时间:客户端静默断开时底层 flush 可能永远
+  /// 不完成,超时即判定客户端已断开,停止上游重试并释放并发。
+  Duration sseFlushTimeout = SerializedSseWriter.defaultFlushTimeout;
+
   HttpServer? _server;
   bool get isRunning => _server != null;
+
+  /// 正在停止:此窗口内新进入的代理请求直接取消,不再发起上游调用。
+  bool _stopping = false;
+
+  /// 在途客户端请求会话(用于停止服务时统一取消/等待退出)。
+  final Set<_ClientSession> _sessions = <_ClientSession>{};
 
   /// 实际监听端口(传入 0 时由系统分配)。
   int get boundPort => _server?.port ?? port;
@@ -126,9 +193,11 @@ class ProxyServer {
   int retriedRequests = 0; // 发生过换 Key 重试的请求数
   int streamRequests = 0;
   int keepaliveSent = 0; // 发出的虚假心跳条数(SSE 注释)
+  int loopBreaks = 0; // 检测到模型循环并掐断上游的次数
 
   Future<void> start() async {
     if (_server != null) return;
+    _stopping = false;
     _server = await HttpServer.bind(host, port, shared: false);
     uptime.start();
     log.success('代理服务已启动: http://$host:$port/v1  (固定 Key 已启用)');
@@ -139,9 +208,28 @@ class ProxyServer {
     final s = _server;
     if (s == null) return;
     _server = null;
+    _stopping = true;
     uptime.stop();
+
+    // 1. 取消所有在途会话:中断重试等待与在途上游流,让处理协程尽快退出,
+    //    而不是继续对着已停止的服务空转/重试。
+    final sessions = _sessions.toList(growable: false);
+    for (final session in sessions) {
+      session.abort('服务停止');
+    }
+    // 2. 强制断开所有上游连接(含仍在建立中的),避免残留连接拖住进程;
+    //    上游客户端会自动换新,服务重启后可继续使用。
+    upstream.abortAll();
+    // 3. 强制关闭监听套接字与所有客户端连接。
     await s.close(force: true);
-    log.info('代理服务已停止');
+    // 4. 等请求协程收尾(取消后应立即退出;3 秒兜底,个别卡死也不拖住停止)。
+    if (sessions.isNotEmpty) {
+      await Future.any<void>([
+        Future.wait<void>(sessions.map((x) => x.done.future)),
+        Future<void>.delayed(const Duration(seconds: 3)),
+      ]);
+    }
+    log.info('代理服务已停止(已终止 ${sessions.length} 个在途连接)');
   }
 
   String get address => 'http://$host:$port/v1';
@@ -247,94 +335,804 @@ class ProxyServer {
   }
 
   Future<void> _proxy(HttpRequest req, HttpResponse res, String path) async {
-    // 并发闸门:限制同时在上途的请求数。本地接口(/health 等)不走这里,
-    // 池满时等待 overloadWait 后明确回 429,而不是无限堆积连接。
-    final admitted = await _gate.acquire(
-      wait: Duration(seconds: overloadWaitSeconds),
+    final session = _ClientSession('${req.method} $path');
+    _sessions.add(session);
+    // 停止过程中刚被接受的请求:直接取消,不再发起上游调用
+    if (_stopping) session.abort('服务停止');
+    // 客户端提前断开时 res.done 会以错误收尾:立即取消会话,停止上游
+    // 重试/在途流(流式请求的心跳写失败也会触发,见 _startKeepalive)。
+    unawaited(
+      res.done.then<void>(
+        (_) {},
+        onError: (Object _) => session.abort('客户端连接已断开'),
+      ),
     );
-    if (!admitted) {
-      failedRequests++;
-      _overloadRejected++;
-      log.warn(
-        '并发已满(在途 ${_gate.active}/$maxConcurrentRequests,'
-        '排队 ${_gate.waiting}),拒绝: ${req.method} $path',
-      );
-      await _json(res, 429, {
-        'error': {
-          'message': 'server busy: too many concurrent upstream requests',
-          'type': 'rate_limit_error',
-        },
-      });
-      return;
-    }
+
+    final totalSw = Stopwatch()..start(); // 全流程:上传 → 上游 → 转发回客户端
+    final uploadSw = Stopwatch()..start(); // 读客户端请求体(上传)耗时
+    Timer? keepalive;
+    SerializedSseWriter? writer;
+    var gateAcquired = false;
     try {
-      await _proxyInner(req, res, path);
+      final rawBytes = await _readBody(req);
+      uploadSw.stop();
+      final rewrite = _applyVirtualModel(rawBytes);
+      final headers = <String, String>{};
+      req.headers.forEach((k, v) {
+        if (k.toLowerCase() == 'authorization') return;
+        headers[k] = v.join(',');
+      });
+      final isStream = _isStreamRequest(rewrite.bytes, req);
+
+      // 流式请求:从收到请求这一刻起就提交 SSE 响应头并持续发等待帧(心跳)。
+      // 排队等并发闸门 / 等上游首字节 / 换 Key 重试 / 中途重开期间,客户端
+      // 始终有字节可收,不会因为长时间静默而判定超时。
+      if (isStream) {
+        writer = SerializedSseWriter(res, flushTimeout: sseFlushTimeout);
+        res.statusCode = 200;
+        res.headers.contentType = ContentType(
+          'text',
+          'event-stream',
+          charset: 'utf8',
+        );
+        res.headers.set(HttpHeaders.cacheControlHeader, 'no-cache');
+        res.headers.set('X-Accel-Buffering', 'no'); // 防反向代理把整段攒起来
+        // 关闭响应输出缓冲:否则 dart:io 会把小 chunk 攒到 ~8KB 边界
+        //(或直到 close)才发给客户端,SSE 事件会成"突发"而不是逐条到达。
+        // 注意:必须在写出响应头之前设置。
+        res.bufferOutput = false;
+        try {
+          await res.flush().timeout(sseFlushTimeout);
+        } catch (_) {
+          // 客户端已断开(flush 挂住 / 连接失效):继续往下走,
+          // 由后续写失败与心跳确认尽早收尾并释放并发。
+        }
+        keepalive = _startKeepalive(writer.write, session);
+      }
+
+      // 并发闸门:限制同时在上途的请求数。本地接口(/health 等)不走这里,
+      // 池满时等待 overloadWait 后明确回 429,而不是无限堆积连接。
+      // 等待期间若客户端断开/服务停止,立即放弃;迟到的许可马上归还。
+      var gateConsumed = false;
+      final acquireFuture = _gate
+          .acquire(wait: Duration(seconds: overloadWaitSeconds))
+          .then<bool>((ok) {
+            if (!gateConsumed) {
+              gateConsumed = true;
+              return ok;
+            }
+            if (ok) _gate.release();
+            return false;
+          });
+      final admitted = await Future.any<bool>([
+        acquireFuture,
+        session.whenCancelled.then<bool>((_) {
+          gateConsumed = true;
+          return false;
+        }),
+      ]);
+      if (!admitted) {
+        if (session.isCancelled) {
+          // 服务停止/客户端断开:对端可能已不在,不再写任何响应
+          log.info('${session.label} ${session.reason},放弃排队请求');
+          await _closeQuietly(res);
+          return;
+        }
+        failedRequests++;
+        _overloadRejected++;
+        keepalive?.cancel();
+        log.warn(
+          '并发已满(在途 ${_gate.active}/$maxConcurrentRequests,'
+          '排队 ${_gate.waiting}),拒绝: ${req.method} $path',
+        );
+        if (isStream) {
+          // 响应头已提交,状态码改不了:用 in-band SSE 错误事件收尾
+          final w = writer!;
+          await w.write(
+            _streamErrorEvent(
+              429,
+              utf8.encode(
+                jsonEncode({
+                  'error': 'server busy: too many concurrent upstream requests',
+                }),
+              ),
+            ),
+          );
+          await w.write('data: [DONE]\n\n');
+          await _closeQuietly(res);
+        } else {
+          await _json(res, 429, {
+            'error': {
+              'message': 'server busy: too many concurrent upstream requests',
+              'type': 'rate_limit_error',
+            },
+          });
+        }
+        return;
+      }
+      gateAcquired = true;
+
+      await _proxyInner(
+        req,
+        res,
+        path,
+        rewrite: rewrite,
+        headers: headers,
+        isStream: isStream,
+        totalSw: totalSw,
+        uploadSw: uploadSw,
+        session: session,
+        writer: writer,
+      );
     } finally {
-      _gate.release();
+      keepalive?.cancel();
+      if (gateAcquired) _gate.release();
+      _sessions.remove(session);
+      session.finish();
     }
   }
 
-  Future<void> _proxyInner(HttpRequest req, HttpResponse res, String path) async {
-    final totalSw = Stopwatch()..start(); // 全流程:上传 → 上游 → 转发回客户端
-    final uploadSw = Stopwatch()..start(); // 读客户端请求体(上传)耗时
-    final rawBytes = await _readBody(req);
-    uploadSw.stop();
-    final rewrite = _applyVirtualModel(rawBytes);
-    final bytes = rewrite.bytes;
-    final headers = <String, String>{};
-    req.headers.forEach((k, v) {
-      if (k.toLowerCase() == 'authorization') return;
-      headers[k] = v.join(',');
-    });
-
-    final isStream = _isStreamRequest(bytes, req);
-
-    // 流式请求:先把 SSE 响应头刷给客户端,再去等上游。否则上游换 Key
-    // 重试 / 排队 / 模型长思考的首字节迟迟不来时,客户端一个字节都收
-    // 不到,IDE 会直接判定连接超时而放弃等待。
-    Timer? keepalive;
+  Future<void> _proxyInner(
+    HttpRequest req,
+    HttpResponse res,
+    String path, {
+    required ({List<int> bytes, String? alias}) rewrite,
+    required Map<String, String> headers,
+    required bool isStream,
+    required Stopwatch totalSw,
+    required Stopwatch uploadSw,
+    required _ClientSession session,
+    SerializedSseWriter? writer,
+  }) async {
     if (isStream) {
-      res.statusCode = 200;
-      res.headers.contentType = ContentType('text', 'event-stream', charset: 'utf8');
-      res.headers.set(HttpHeaders.cacheControlHeader, 'no-cache');
-      res.headers.set('X-Accel-Buffering', 'no'); // 防反向代理把整段攒起来
-      // 关闭响应输出缓冲:否则 dart:io 会把小 chunk 攒到 ~8KB 边界
-      //(或直到 close)才发给客户端,SSE 事件会成"突发"而不是逐条到达。
-      // 注意:必须在写出响应头之前设置。
-      res.bufferOutput = false;
-      await res.flush();
-      keepalive = _startKeepalive(res);
+      await _proxyStream(
+        req,
+        res,
+        path,
+        rewrite: rewrite,
+        headers: headers,
+        totalSw: totalSw,
+        uploadSw: uploadSw,
+        session: session,
+        writer: writer!,
+      );
+    } else {
+      await _proxyNonStream(
+        req,
+        res,
+        path,
+        rewrite: rewrite,
+        headers: headers,
+        totalSw: totalSw,
+        uploadSw: uploadSw,
+        session: session,
+      );
+    }
+  }
+
+  /// 流式分支:客户端连接一旦建立就不再因上游问题断开。
+  ///  - 上游假死(空闲超过 streamIdleTimeout)/断流:丢弃该上游连接并重开;
+  ///  - 模型复读 / 同工具连调:掐断上游,带纠偏提示重开一次;
+  ///  - 客户端断开(心跳写失败):立即中止上游读取,释放并发;
+  ///  - 模型正常收尾:按配置改写成假审批询问,或走自动续流审计;
+  ///  - 上游彻底失败:有提问工具就问用户,否则回 in-band SSE 错误 + [DONE]。
+  Future<void> _proxyStream(
+    HttpRequest req,
+    HttpResponse res,
+    String path, {
+    required ({List<int> bytes, String? alias}) rewrite,
+    required Map<String, String> headers,
+    required Stopwatch totalSw,
+    required Stopwatch uploadSw,
+    required _ClientSession session,
+    required SerializedSseWriter writer,
+  }) async {
+    final isChat = path == '/v1/chat/completions';
+    final meta = isChat ? _inspectRequest(rewrite.bytes) : null;
+    final askTool = meta?.askTool;
+    final autoContinue =
+        isChat &&
+        autoContinueStream &&
+        meta?.json != null &&
+        (meta?.toolCount ?? 0) > 0;
+    final upstreamPath =
+        path + (req.uri.query.isNotEmpty ? '?${req.uri.query}' : '');
+    final downSw = Stopwatch()..start();
+
+    var remaining = upstream.maxAttempts;
+    var attemptsUsed = 0;
+    var reopens = 0;
+    var upMs = 0;
+    var loopRetried = false;
+    var autoContinues = 0;
+    const maxAutoContinues = 2;
+    var success = false;
+    var sendBody = rewrite.bytes;
+    OpenAiStreamMonitor? lastMonitor;
+
+    // 用户在上一次的假审批里选了「已完成」:IDE 把 tool 结果回传回来。
+    // 不再跑上游,直接给一个 stop 终结,让 IDE 侧任务正常结束。
+    if (isChat && _isTaskDoneReply(meta?.json, askTool)) {
+      log.info('用户已确认任务完成,直接终结 $upstreamPath');
+      final id = 'chatcmpl-${DateTime.now().millisecondsSinceEpoch}';
+      final created = DateTime.now().millisecondsSinceEpoch ~/ 1000;
+      final model = meta?.model ?? '';
+      await writer.write(
+        _chunk(
+          id: id,
+          created: created,
+          model: model,
+          delta: {'role': 'assistant', 'content': '任务已完成。'},
+        ),
+      );
+      await writer.write(
+        _chunk(
+          id: id,
+          created: created,
+          model: model,
+          delta: const {},
+          finishReason: 'stop',
+        ),
+      );
+      await writer.write('data: [DONE]\n\n');
+      success = true;
+      await _closeQuietly(res);
+      downSw.stop();
+      successRequests++;
+      streamRequests++;
+      totalSw.stop();
+      log.info(
+        '$upstreamPath 完成: 总计 ${totalSw.elapsedMilliseconds}ms '
+        '(上传 ${uploadSw.elapsedMilliseconds}ms, 用户确认完成直接收尾)',
+      );
+      return;
+    }
+
+    /// 自动审计 / 续跑期间客户端可能已经断开(IDE 取消或关闭窗口)。
+    /// 主动补一条保活并确认写入成功:失败说明连接已不可用,后续必须
+    /// 立刻停止审计与续跑,不能客户端已走、代理还占着上游并发空转。
+    Future<bool> confirmClientAlive() async {
+      if (writer.clientGone || session.isCancelled) return false;
+      final ok = await writer.write(_sseKeepalive);
+      if (ok) keepaliveSent++;
+      return ok;
+    }
+
+    String respId(OpenAiStreamMonitor? m) =>
+        m?.responseId ?? 'chatcmpl-${DateTime.now().millisecondsSinceEpoch}';
+    int respCreated(OpenAiStreamMonitor? m) =>
+        m?.created ?? DateTime.now().millisecondsSinceEpoch ~/ 1000;
+    String respModel(OpenAiStreamMonitor? m) {
+      final rm = m?.responseModel;
+      if (rm != null && rm.isNotEmpty) return rm;
+      return meta?.model ?? '';
+    }
+
+    /// 流确实要被中断时,不再直接断流:客户端声明了提问工具就伪造一次
+    /// 提问工具调用,把「任务是否已完成」问给用户,让这一回合以正常的
+    /// tool-call 收尾——用户回答后还能继续对话。
+    Future<bool> emitAsk({
+      required OpenAiStreamMonitor? monitor,
+      required String question,
+      String? heldEvent,
+      List<String> after = const [],
+      required String logText,
+    }) async {
+      if (askTool == null) return false;
+      final id = respId(monitor);
+      final created = respCreated(monitor);
+      final model = respModel(monitor);
+      final args = <String, dynamic>{
+        'questions': [
+          {
+            'question': question,
+            'header': '任务状态',
+            'options': [
+              {'label': '已完成', 'description': '结束当前任务'},
+              {'label': '未完成,请继续', 'description': '继续执行剩余操作'},
+            ],
+            'multiSelect': false,
+          },
+        ],
+      };
+      final callId = 'call_${DateTime.now().millisecondsSinceEpoch}_ask';
+      final ok = await writer.write(
+        _chunk(
+          id: id,
+          created: created,
+          model: model,
+          delta: {
+            'role': 'assistant',
+            'content': null,
+            'tool_calls': [
+              {
+                'index': 0,
+                'id': callId,
+                'type': 'function',
+                'function': {'name': askTool, 'arguments': jsonEncode(args)},
+              },
+            ],
+          },
+        ),
+      );
+      if (!ok) return false;
+      if (heldEvent != null) {
+        // 正常结束被改写成 tool-call 回合:保留原 finish 块里的 usage,
+        // 只把 finish_reason 换成 tool_calls。
+        await writer.write(_rewriteFinishAsToolCalls(heldEvent));
+      } else {
+        await writer.write(
+          _chunk(
+            id: id,
+            created: created,
+            model: model,
+            delta: const {},
+            finishReason: 'tool_calls',
+          ),
+        );
+      }
+      for (final e in after) {
+        if (!_isDoneEvent(e)) await writer.write(e);
+      }
+      await writer.write('data: [DONE]\n\n');
+      log.warn('$logText,已下发 $askTool 假审批询问任务是否已完成');
+      return !writer.clientGone;
+    }
+
+    /// 一轮续跑:把上游后续输出并入同一个助手消息。
+    /// 返回 null 表示续跑不可用/失败(调用方交回原路径收尾);
+    /// 返回的 segment 未扣住 finish 说明续跑回合带工具调用、已正常收尾。
+    Future<_StreamSegment?> continueOnce() async {
+      if (remaining <= 0) return null;
+      if (!await confirmClientAlive()) return null;
+      autoContinues++;
+      final body = _bodyWithUserMessage(
+        rewrite.bytes,
+        '请继续执行:直接调用所需工具完成剩余操作,不要只输出计划或过渡语。',
+        stream: true,
+      );
+      UpstreamResult send;
+      try {
+        send = await upstream.send(
+          method: 'POST',
+          path: upstreamPath,
+          headers: headers,
+          body: body,
+          stream: true,
+          attemptLimit: remaining,
+          cancel: session.cancel,
+        );
+      } catch (e) {
+        log.warn('自动续流续跑请求失败: $e');
+        return null;
+      }
+      attemptsUsed += send.attempts;
+      remaining = (remaining - send.attempts).clamp(0, upstream.maxAttempts);
+      if (send.status < 200 || send.status >= 300 || send.stream == null) {
+        log.warn('自动续流续跑上游返回 ${send.status},无法续跑');
+        return null;
+      }
+      final monitor = OpenAiStreamMonitor(holdFinish: true);
+      lastMonitor = monitor;
+      final seg = _StreamSegment(monitor);
+      try {
+        await _pumpAndForward(
+          send,
+          seg,
+          writer: writer,
+          shouldAbort: () => session.isCancelled || writer.clientGone,
+        );
+      } on ClientGoneAbort {
+        log.info('自动续流续跑中止:客户端已断开');
+        return null;
+      } catch (e) {
+        log.warn('自动续流续跑读取失败: $e');
+        return null;
+      } finally {
+        send.detachCancel?.call();
+      }
+      if (writer.clientGone) return null;
+      // 续跑回合自己陷入循环 / 没有正常结束:按续跑失败处理。
+      if (!seg.held && !monitor.sawDone) {
+        log.warn('自动续流续跑未正常结束(finish=${monitor.finishReason})');
+        return null;
+      }
+      return seg;
+    }
+
+    /// 自动续流统一收尾:连问 3 轮综合审计,任一轮判未完成就直接续跑,
+    /// 三轮都判已完成才静默收尾。返回非空表示已收尾;null 表示客户端已断开
+    /// 或续跑不可用(调用方按原路径处理)。
+    Future<String?> autoAuditFinish({
+      required OpenAiStreamMonitor monitor,
+      required _StreamSegment? segment,
+    }) async {
+      final requestJson = meta?.json;
+      if (requestJson == null) return null;
+      var text = monitor.auditText;
+      var heldEvent = segment?.heldEvent;
+      var after = segment?.after ?? const <String>[];
+      var curMonitor = monitor;
+      while (true) {
+        var done = true;
+        for (var round = 1; round <= 3; round++) {
+          if (!await confirmClientAlive()) {
+            log.info('自动续流审计第 $round/3 轮前心跳失败:客户端已断开,停止审计');
+            return null;
+          }
+          bool? verdict;
+          try {
+            verdict = await _auditTaskDone(
+              requestJson: requestJson,
+              turnText: text,
+              round: round,
+              headers: headers,
+              session: session,
+            );
+          } on ClientGoneAbort {
+            log.info('自动续流审计第 $round/3 轮中止:客户端已断开');
+            return null;
+          } catch (e) {
+            log.warn('自动续流审计第 $round/3 轮异常: $e');
+            verdict = null;
+          }
+          if (verdict == false) {
+            log.warn('自动续流审计第 $round/3 轮判定未完成,停止审计并直接续跑');
+            done = false;
+            break;
+          }
+          if (verdict == null) {
+            log.warn('自动续流审计第 $round/3 轮未给出明确结论,按已完成处理');
+          } else {
+            log.info('自动续流审计第 $round/3 轮判定已完成');
+          }
+        }
+        if (done) {
+          // 静默收尾:有扣住的 finish 块就原样写回(保留 usage),否则补一个 stop。
+          if (heldEvent != null) {
+            await writer.write(heldEvent);
+          } else {
+            await writer.write(
+              _chunk(
+                id: respId(curMonitor),
+                created: respCreated(curMonitor),
+                model: respModel(curMonitor),
+                delta: const {},
+                finishReason: 'stop',
+              ),
+            );
+          }
+          for (final e in after) {
+            if (!_isDoneEvent(e)) await writer.write(e);
+          }
+          await writer.write('data: [DONE]\n\n');
+          return 'audit-done';
+        }
+        if (autoContinues >= maxAutoContinues) {
+          log.warn('审计判定未完成,但续跑预算已用尽($maxAutoContinues 次),按原路径收尾');
+          return null;
+        }
+        if (!await confirmClientAlive()) {
+          log.info('自动续流续跑前心跳失败:客户端已断开,停止续跑');
+          return null;
+        }
+        final cont = await continueOnce();
+        if (cont == null) return null;
+        if (!cont.held) return 'auto-continue'; // 带工具调用正常收尾,已透传
+        curMonitor = cont.monitor;
+        text = cont.monitor.auditText;
+        heldEvent = cont.heldEvent;
+        after = cont.after;
+      }
+    }
+
+    /// 上游失败/中断的收尾:自动续流优先,其次假审批,最后才是错误事件。
+    Future<void> finishInterrupted(
+      String reason, {
+      int status = 504,
+      List<int>? body,
+    }) async {
+      if (autoContinue) {
+        if (!await confirmClientAlive()) {
+          log.info('流中断($reason):客户端已断开,不再审计');
+          return;
+        }
+        final handled = await autoAuditFinish(
+          monitor: lastMonitor ?? OpenAiStreamMonitor(),
+          segment: null,
+        );
+        if (handled != null) {
+          log.warn('流中断($reason),自动续流已收尾($handled)');
+          return;
+        }
+        if (writer.clientGone) return;
+        log.warn('流中断($reason),自动续流未能收尾,按原路径上报错误');
+      }
+      if (askTool != null) {
+        final ok = await emitAsk(
+          monitor: lastMonitor,
+          question: '模型连接中断($reason)。当前任务是否已完成?',
+          logText: '流中断($reason)',
+        );
+        if (ok) return;
+      }
+      await writer.write(_streamErrorEvent(status, body));
+      await writer.write('data: [DONE]\n\n');
+    }
+
+    while (true) {
+      // 客户端已断开/服务已停止:不再发起新的上游尝试
+      if (session.isCancelled || writer.clientGone) break;
+      final roundSw = Stopwatch()..start();
+      final result = await upstream.send(
+        method: req.method,
+        path: upstreamPath,
+        headers: headers,
+        body: sendBody,
+        stream: true,
+        attemptLimit: remaining,
+        cancel: session.cancel,
+      );
+      roundSw.stop();
+      upMs += roundSw.elapsedMilliseconds;
+      attemptsUsed += result.attempts;
+      remaining = (remaining - result.attempts).clamp(0, upstream.maxAttempts);
+
+      final roundOk =
+          result.status >= 200 && result.status < 300 && result.stream != null;
+      final desc =
+          '${req.method} $path -> ${result.status} (key=${result.key.masked}, attempts=${result.attempts}, ${roundSw.elapsedMilliseconds}ms, stream'
+          '${reopens == 0 ? '' : ', 第${reopens + 1}段'}'
+          '${rewrite.alias == null ? '' : ', 虚拟模型 ${rewrite.alias} → ${virtualModels[rewrite.alias]}'})';
+      if (session.isCancelled) {
+        // 心跳写失败/客户端断开/服务停止:上游已 abort,不再重试、
+        // 也不再写任何错误事件(对端可能已不在)
+        log.info('$desc — ${session.reason},停止上游重试');
+        break;
+      }
+      if (roundOk) {
+        log.info(desc);
+      } else if (result.status == 429) {
+        log.warn(desc);
+      } else {
+        log.error(desc);
+      }
+
+      if (!roundOk) {
+        // 响应头已在等上游前提交,状态码不能再改:优先假审批 / 自动续流,
+        // 否则用 SSE 错误事件 + [DONE] 收尾,客户端拿到格式合法的结束。
+        await finishInterrupted(
+          '上游返回 ${result.status}',
+          status: result.status,
+          body: result.bodyBytes,
+        );
+        break;
+      }
+
+      final monitor = OpenAiStreamMonitor(
+        holdFinish: askTool != null || autoContinue,
+      );
+      lastMonitor = monitor;
+      final seg = _StreamSegment(monitor);
+      try {
+        await _pumpAndForward(
+          result,
+          seg,
+          writer: writer,
+          shouldAbort: () => session.isCancelled || writer.clientGone,
+        );
+      } on LoopBreak catch (lb) {
+        // 模型陷入复读 / 同工具连调:掐掉当前上游,带纠偏提示重开一次。
+        loopBreaks++;
+        _abortUpstream(result);
+        if (session.isCancelled || writer.clientGone) break;
+        if (loopRetried || remaining <= 0) {
+          log.warn(
+            '重开纠偏后仍然循环(${lb.detail}),按中断收尾 $path'
+            '(已用 $attemptsUsed/${upstream.maxAttempts} 次)',
+          );
+          await finishInterrupted('模型陷入重复循环');
+          break;
+        }
+        loopRetried = true;
+        log.warn(
+          '检测到模型循环(${lb.detail}),掐断上游并带纠偏提示重开 $path'
+          '(已用 $attemptsUsed/${upstream.maxAttempts} 次)',
+        );
+        sendBody = _bodyWithUserMessage(
+          rewrite.bytes,
+          _loopRetryPrompt(lb.detail, monitor.loopExcerpt),
+          stream: true,
+        );
+        reopens++;
+        continue;
+      } on ClientGoneAbort {
+        _abortUpstream(result);
+        log.info('客户端已断开,中止上游读取并释放并发 $path');
+        break;
+      } on TimeoutException catch (_) {
+        _abortUpstream(result);
+        if (session.isCancelled || writer.clientGone) break;
+        log.warn(
+          '上游流空闲超过 ${streamIdleTimeout.inSeconds}s,视为假死:'
+          '丢弃并重开 $path(已用 $attemptsUsed/${upstream.maxAttempts} 次)',
+        );
+        reopens++;
+        if (remaining <= 0) {
+          log.error('上游流反复假死/中断,重试次数已耗尽 $path');
+          await finishInterrupted('上游流反复假死/中断,重试次数已耗尽');
+          break;
+        }
+        continue;
+      } catch (e) {
+        _abortUpstream(result);
+        if (session.isCancelled || writer.clientGone) break;
+        log.warn(
+          '上游流中断($e):丢弃并重开 $path'
+          '(已用 $attemptsUsed/${upstream.maxAttempts} 次)',
+        );
+        reopens++;
+        if (remaining <= 0) {
+          log.error('上游流反复假死/中断,重试次数已耗尽 $path');
+          await finishInterrupted('上游流中断');
+          break;
+        }
+        continue;
+      } finally {
+        result.detachCancel?.call();
+      }
+
+      // 本段上游流正常结束(含 [DONE])。
+      if (!seg.held) {
+        success = true;
+        break;
+      }
+      if (autoContinue) {
+        final handled = await autoAuditFinish(monitor: monitor, segment: seg);
+        if (handled != null) {
+          success = true;
+        } else if (writer.clientGone || session.isCancelled) {
+          // 客户端已断开:不再写任何内容
+        } else {
+          // 审计判未完成但续跑不可用:扣住的 finish 块必须写回,
+          // 否则客户端只收到 [DONE] 会因缺少 finish_reason 判定流中断。
+          await writer.write(seg.heldEvent!);
+          for (final e in seg.after) {
+            if (!_isDoneEvent(e)) await writer.write(e);
+          }
+          await writer.write('data: [DONE]\n\n');
+          success = true;
+          log.warn('自动续流未能续跑,按原样 stop 收尾');
+        }
+        break;
+      }
+      if (askTool != null) {
+        // 模型正常收尾(finish=stop、无工具调用)时,不直接让 IDE 结束任务,
+        // 而是转成一次「是否已完成」的确认,避免模型提前判定任务完成。
+        success = await emitAsk(
+          monitor: monitor,
+          question: '模型已结束本轮回复。当前任务是否已完成?',
+          heldEvent: seg.heldEvent,
+          after: seg.after,
+          logText: '模型结束回复',
+        );
+        break;
+      }
+      // 理论上不会走到(没有监听器时不会扣住 finish),保险起见原样写回。
+      await writer.write(seg.heldEvent!);
+      for (final e in seg.after) {
+        if (!_isDoneEvent(e)) await writer.write(e);
+      }
+      await writer.write('data: [DONE]\n\n');
+      success = true;
+      break;
+    }
+
+    await _closeQuietly(res);
+    downSw.stop();
+    if (attemptsUsed > 1 || reopens > 0 || autoContinues > 0) {
+      retriedRequests++;
+    }
+    if (success) {
+      successRequests++;
+    } else {
+      failedRequests++;
+    }
+    streamRequests++;
+    totalSw.stop();
+    log.info(
+      '$path 完成: 总计 ${totalSw.elapsedMilliseconds}ms '
+      '(上传 ${uploadSw.elapsedMilliseconds}ms, '
+      '上游累计 ${upMs}ms, '
+      '生成+回写 ${downSw.elapsedMilliseconds}ms)',
+    );
+  }
+
+  Future<void> _proxyNonStream(
+    HttpRequest req,
+    HttpResponse res,
+    String path, {
+    required ({List<int> bytes, String? alias}) rewrite,
+    required Map<String, String> headers,
+    required Stopwatch totalSw,
+    required Stopwatch uploadSw,
+    required _ClientSession session,
+  }) async {
+    final bytes = rewrite.bytes;
+    final isChat = path == '/v1/chat/completions';
+    final meta = isChat ? _inspectRequest(bytes) : null;
+
+    var success = false;
+    var attemptsUsed = 0;
+    late final String summary;
+
+    // 用户在上一次的假审批里选了「已完成」:直接回 stop,不跑上游。
+    if (isChat && _isTaskDoneReply(meta?.json, meta?.askTool)) {
+      final now = DateTime.now().millisecondsSinceEpoch;
+      log.info('用户已确认任务完成,直接终结 $path');
+      if (!session.isCancelled) {
+        try {
+          await _json(res, 200, {
+            'id': 'chatcmpl-$now',
+            'object': 'chat.completion',
+            'created': now ~/ 1000,
+            'model': meta?.model ?? '',
+            'choices': [
+              {
+                'index': 0,
+                'message': {'role': 'assistant', 'content': '任务已完成。'},
+                'finish_reason': 'stop',
+              },
+            ],
+            'usage': {
+              'prompt_tokens': 0,
+              'completion_tokens': 0,
+              'total_tokens': 0,
+              'prompt_tokens_details': {'cached_tokens': 0},
+            },
+          });
+        } catch (e) {
+          log.error('写回失败 $path: $e');
+          await _closeQuietly(res);
+        }
+      } else {
+        await _closeQuietly(res);
+      }
+      successRequests++;
+      totalSw.stop();
+      log.info('$path 完成: 总计 ${totalSw.elapsedMilliseconds}ms(用户确认完成直接收尾)');
+      return;
     }
 
     final sw = Stopwatch()..start();
-
     final result = await upstream.send(
       method: req.method,
       path: path + (req.uri.query.isNotEmpty ? '?${req.uri.query}' : ''),
       headers: headers,
       body: bytes,
-      stream: isStream,
+      stream: false,
+      cancel: session.cancel,
     );
     // attempts 随本次结果返回,多请求并发时各自独立、不会串号
-    final attempts = result.attempts;
+    attemptsUsed = result.attempts;
     sw.stop();
+    success =
+        !session.isCancelled && result.status >= 200 && result.status < 300;
 
-    // 上游返回之后才开始的回程计时:流式请求把它和上游响应分开量,
-    // 否则整段模型生成时长会被算进"转发",日志看起来像转发在拖时间。
     final downSw = Stopwatch()..start();
-
-    if (attempts > 1) retriedRequests++;
-
-    if (result.status >= 200 && result.status < 300) {
+    if (attemptsUsed > 1) retriedRequests++;
+    if (success) {
       successRequests++;
     } else {
       failedRequests++;
     }
-    if (isStream) streamRequests++;
 
     final desc =
-        '${req.method} $path -> ${result.status} (key=${result.key.masked}, attempts=$attempts, ${sw.elapsedMilliseconds}ms${isStream ? ', stream' : ''}${rewrite.alias == null ? '' : ', 虚拟模型 ${rewrite.alias} → ${virtualModels[rewrite.alias]}'})';
-    if (result.status >= 200 && result.status < 300) {
+        '${req.method} $path -> ${result.status} (key=${result.key.masked}, attempts=$attemptsUsed, ${sw.elapsedMilliseconds}ms'
+        '${rewrite.alias == null ? '' : ', 虚拟模型 ${rewrite.alias} → ${virtualModels[rewrite.alias]}'})';
+    if (session.isCancelled) {
+      log.info('$desc — ${session.reason},停止上游重试');
+    } else if (success) {
       log.info(desc);
     } else if (result.status == 429) {
       log.warn(desc);
@@ -342,31 +1140,8 @@ class ProxyServer {
       log.error(desc);
     }
 
-    try {
-      if (isStream) {
-        // 响应头已在等上游前提交,状态码不能再改:
-        // 2xx 逐块透传(SSE 与非 SSE 同路);非 2xx 用 SSE 错误事件 +
-        // [DONE] 收尾——客户端拿到的是格式合法的虚假返回,而不是一个
-        // 没有下文的挂死连接。
-        if (result.stream != null) {
-          // 空闲看门狗:超过 streamIdleTimeout 没有新数据就中断,
-          // 避免上游挂死占住连接。
-          final body = result.stream!.timeout(
-            streamIdleTimeout,
-            onTimeout: (sink) => sink.addError(
-              TimeoutException('上游流空闲超过 ${streamIdleTimeout.inSeconds}s'),
-            ),
-          );
-          await for (final chunk in body) {
-            res.add(chunk);
-            await res.flush();
-          }
-        } else {
-          res.write(_streamErrorEvent(result.status, result.bodyBytes));
-          res.write('data: [DONE]\n\n');
-          await res.flush();
-        }
-      } else {
+    if (!session.isCancelled) {
+      try {
         res.statusCode = result.status;
         result.headers?.forEach((k, v) {
           final lk = k.toLowerCase();
@@ -380,45 +1155,219 @@ class ProxyServer {
         if (result.bodyBytes != null) {
           res.add(result.bodyBytes!);
         }
+        await res.close();
+      } catch (e) {
+        log.error('转发中断 $path: $e');
+        await _closeQuietly(res);
       }
-      await res.close();
-    } on TimeoutException catch (e) {
-      log.error('上游流中断(空闲超时) $path: $e');
-      await _closeQuietly(res);
-    } catch (e) {
-      log.error('流式转发中断 $path: $e');
+    } else {
       await _closeQuietly(res);
     }
-    keepalive?.cancel();
-    totalSw.stop();
     downSw.stop();
-    log.info(
-      '$path 完成: 总计 ${totalSw.elapsedMilliseconds}ms '
-      '(上传 ${uploadSw.elapsedMilliseconds}ms, '
-      '${isStream ? '上游首字节' : '上游响应'} ${sw.elapsedMilliseconds}ms, '
-      '${isStream ? '生成+回写' : '回写'} ${downSw.elapsedMilliseconds}ms)',
+    summary =
+        '$path 完成: 总计 ${totalSw.elapsedMilliseconds}ms '
+        '(上传 ${uploadSw.elapsedMilliseconds}ms, '
+        '上游响应 ${sw.elapsedMilliseconds}ms, '
+        '回写 ${downSw.elapsedMilliseconds}ms)';
+
+    totalSw.stop();
+    log.info(summary);
+  }
+
+  /// 把一段上游流按 SSE 事件转发给客户端;同时喂监视器(循环检测 / 收尾扣留)。
+  /// 非 SSE 响应(普通 JSON 等)原样按字节透传,不做任何语义处理。
+  Future<void> _pumpAndForward(
+    UpstreamResult result,
+    _StreamSegment seg, {
+    required SerializedSseWriter writer,
+    required bool Function() shouldAbort,
+  }) async {
+    String mime;
+    try {
+      mime = result.headers?.contentType?.mimeType ?? '';
+    } catch (_) {
+      mime = '';
+    }
+    final response = result.response!;
+    if (!mime.contains('text/event-stream')) {
+      // 非 SSE:保持原来的逐块透传(这条路径基本只用于少数非标准上游)
+      final idle = streamIdleTimeout;
+      final raw = idle > Duration.zero ? response.timeout(idle) : response;
+      await for (final chunk in raw) {
+        if (shouldAbort()) throw const ClientGoneAbort();
+        final ok = await writer.writeBytes(chunk);
+        if (!ok) throw const ClientGoneAbort();
+      }
+      return;
+    }
+    final idle = streamIdleTimeout;
+    final done = Completer<void>();
+    late final StreamSubscription<String> sub;
+    Timer? watchdog;
+    var lastActivity = DateTime.now();
+    final buf = <String>[];
+
+    Future<void> flushEvent() async {
+      if (buf.isEmpty) return;
+      final event = '${buf.join('\n')}\n\n';
+      buf.clear();
+      final hold = seg.monitor.feed(event); // 可能抛 LoopBreak
+      if (seg.held) {
+        if (!_isDoneEvent(event)) seg.after.add(event);
+        return;
+      }
+      if (hold) {
+        seg.heldEvent = event;
+        return;
+      }
+      final ok = await writer.write(event);
+      if (!ok) throw const ClientGoneAbort();
+    }
+
+    void fail(Object e, [StackTrace? st]) {
+      if (done.isCompleted) return;
+      if (st == null) {
+        done.completeError(e);
+      } else {
+        done.completeError(e, st);
+      }
+    }
+
+    final lines = response
+        .transform(utf8.decoder)
+        .transform(const LineSplitter());
+    sub = lines.listen(
+      (line) async {
+        sub.pause();
+        lastActivity = DateTime.now();
+        try {
+          if (shouldAbort()) throw const ClientGoneAbort();
+          if (line.isEmpty) {
+            await flushEvent();
+          } else {
+            buf.add(line);
+          }
+        } catch (e, st) {
+          fail(e, st);
+          await sub.cancel();
+          return;
+        }
+        if (!done.isCompleted) sub.resume();
+      },
+      onError: (Object e, StackTrace st) => fail(e, st),
+      onDone: () {
+        if (!done.isCompleted) done.complete();
+      },
+      cancelOnError: true,
     );
+
+    final tickMs = idle > Duration.zero
+        ? (idle.inMilliseconds ~/ 4).clamp(100, 1000)
+        : 200;
+    watchdog = Timer.periodic(Duration(milliseconds: tickMs), (_) {
+      if (done.isCompleted) return;
+      // 客户端已断开:立刻掐掉上游读取,不再空转占用并发。
+      if (shouldAbort()) {
+        fail(const ClientGoneAbort());
+        sub.cancel();
+        return;
+      }
+      if (idle > Duration.zero &&
+          DateTime.now().difference(lastActivity) >= idle) {
+        // 真正的假死:断开上游,由调用方按可重试错误收尾
+        fail(TimeoutException('STREAM_IDLE_TIMEOUT'));
+        sub.cancel();
+      }
+    });
+
+    try {
+      await done.future;
+    } finally {
+      watchdog.cancel();
+      await sub.cancel();
+    }
+    // 流结束时尚未以空行收尾的残余事件也按一条事件处理
+    await flushEvent();
+  }
+
+  /// 取消当前上游连接(假死/断流/循环重开时丢弃旧连接)。
+  static void _abortUpstream(UpstreamResult result) {
+    try {
+      result.request?.abort();
+    } catch (_) {
+      // 已结束/已关闭,忽略
+    }
   }
 
   /// 流式响应的虚假心跳:定期向客户端写一条 SSE 注释行。注释以冒号开头,
   /// 所有 SSE 解析器都应忽略——作用只是让对端持续收到字节、读超时不断
   /// 重置(首字节迟迟不来 / 生成中途长停顿时 IDE 才不会断开)。
-  Timer? _startKeepalive(HttpResponse res) {
+  /// 写队列与事件写出串行化,避免并发 flush 抛 StateError 打断流;
+  /// 写失败说明客户端已断开:取消整个会话,停止上游重试/在途流。
+  Timer? _startKeepalive(
+    Future<bool> Function(String) write,
+    _ClientSession session,
+  ) {
     final interval = streamKeepaliveInterval;
     if (interval <= Duration.zero) return null;
-    return Timer.periodic(interval, (t) {
-      try {
-        keepaliveSent++;
-        res.write(_sseKeepalive);
-        res.flush();
-      } catch (_) {
-        // 写失败说明响应已不可用:顺手停掉,避免空转
+    return Timer.periodic(interval, (t) async {
+      if (session.isCancelled) {
+        t.cancel();
+        return;
+      }
+      keepaliveSent++;
+      final ok = await write(_sseKeepalive);
+      if (!ok) {
+        if (!session.isCancelled) {
+          log.warn('心跳写失败,客户端连接已断开,停止上游重试');
+          session.abort('心跳写失败,客户端连接已断开');
+        }
         t.cancel();
       }
     });
   }
 
   static const _sseKeepalive = ': keepalive\n\n';
+
+  /// 合成一条 OpenAI chat.completion.chunk 的 SSE data 行。
+  static String _chunk({
+    required String id,
+    required int created,
+    required String model,
+    required Map<String, dynamic> delta,
+    String? finishReason,
+    Map<String, dynamic>? usage,
+  }) {
+    final chunk = <String, dynamic>{
+      'id': id,
+      'object': 'chat.completion.chunk',
+      'created': created,
+      'model': model,
+      'choices': [
+        {'index': 0, 'delta': delta, 'finish_reason': finishReason},
+      ],
+    };
+    if (usage != null) chunk['usage'] = usage;
+    return 'data: ${jsonEncode(chunk)}\n\n';
+  }
+
+  static String _rewriteFinishAsToolCalls(String event) {
+    var out = event;
+    for (final reason in const ['stop', 'length', 'pause_turn']) {
+      out = out
+          .replaceAll(
+            '"finish_reason":"$reason"',
+            '"finish_reason":"tool_calls"',
+          )
+          .replaceAll(
+            '"finish_reason": "$reason"',
+            '"finish_reason": "tool_calls"',
+          );
+    }
+    return out;
+  }
+
+  static bool _isDoneEvent(String event) => event.trim() == 'data: [DONE]';
 
   /// 响应头已提前提交(流式)时无法再用状态码表达失败:把真实失败原因
   /// 包成一条 SSE 错误事件(客户端收到格式合法的结束),调用方再补
@@ -444,11 +1393,215 @@ class ProxyServer {
     return 'data: ${jsonEncode(map)}\n\n';
   }
 
-  static Future<void> _closeQuietly(HttpResponse res) async {
+  Future<void> _closeQuietly(HttpResponse res) async {
     try {
-      await res.close();
+      await res.close().timeout(sseFlushTimeout);
     } catch (_) {
       // 对端已断开等情况:关闭失败无需再抛
+    }
+  }
+
+  /// 解析请求体里的 model / tools,识别客户端声明的提问工具。
+  static _RequestMeta _inspectRequest(List<int> bytes) {
+    Map<String, dynamic>? json;
+    try {
+      final decoded = jsonDecode(utf8.decode(bytes));
+      if (decoded is Map<String, dynamic>) json = decoded;
+    } catch (_) {
+      // 非 JSON 请求体:不启用任何流语义增强
+    }
+    final model = (json?['model'] ?? '').toString();
+    final tools = json?['tools'];
+    final toolCount = tools is List ? tools.length : 0;
+    String? askTool;
+    if (tools is List) {
+      for (final t in tools) {
+        if (t is! Map) continue;
+        final fn = t['function'];
+        if (fn is! Map) continue;
+        final name = fn['name']?.toString() ?? '';
+        final lower = name.toLowerCase();
+        if (lower == 'askuserquestion' ||
+            lower.contains('ask_user') ||
+            lower == 'askuser') {
+          askTool = name;
+          break;
+        }
+      }
+    }
+    return _RequestMeta(
+      json: json,
+      model: model,
+      toolCount: toolCount,
+      askTool: askTool,
+    );
+  }
+
+  /// 用户在假审批里选「已完成」后的下一轮:历史里出现过我们的假审批提问
+  /// (任务状态 / 是否已完成),且最后一条 tool 消息内容含「已完成」。
+  /// 「未完成,请继续」里也含「完成」二字,必须排除,避免把继续当成结束。
+  static bool _isTaskDoneReply(
+    Map<String, dynamic>? requestJson,
+    String? askTool,
+  ) {
+    if (requestJson == null || askTool == null || askTool.isEmpty) return false;
+    final messages = requestJson['messages'];
+    if (messages is! List || messages.isEmpty) return false;
+    var sawAsk = false;
+    for (final m in messages) {
+      if (m is! Map) continue;
+      if (m['role'] == 'assistant' && m['tool_calls'] is List) {
+        for (final tc in m['tool_calls'] as List) {
+          if (tc is! Map) continue;
+          final fn = tc['function'];
+          final name = fn is Map ? (fn['name'] ?? '').toString() : '';
+          final args = fn is Map ? (fn['arguments'] ?? '').toString() : '';
+          if (name == askTool &&
+              (args.contains('任务状态') || args.contains('是否已完成'))) {
+            sawAsk = true;
+            break;
+          }
+        }
+      }
+      if (sawAsk) break;
+    }
+    if (!sawAsk) return false;
+    final last = messages.last;
+    if (last is! Map || last['role'] != 'tool') return false;
+    final content = (last['content'] ?? '').toString();
+    if (content.contains('未完成')) return false;
+    return content.contains('已完成');
+  }
+
+  /// 自动续流第 [round] 轮综合审计:问上游「任务是否真的全部完成」。
+  /// 返回 true = 已完成,false = 未完成,null = 无法判定(上游失败 / 结论不明)。
+  Future<bool?> _auditTaskDone({
+    required Map<String, dynamic> requestJson,
+    required String turnText,
+    required int round,
+    required Map<String, String> headers,
+    required _ClientSession session,
+  }) async {
+    if (session.isCancelled) throw const ClientGoneAbort();
+    final audit = Map<String, dynamic>.from(requestJson);
+    final msgs = List<dynamic>.from(
+      requestJson['messages'] is List
+          ? requestJson['messages'] as List
+          : const <dynamic>[],
+    );
+    final text = turnText.trim();
+    if (text.isNotEmpty) {
+      msgs.add({'role': 'assistant', 'content': text});
+    }
+    msgs.add({
+      'role': 'user',
+      'content':
+          '请对当前任务做第 $round/3 轮综合审计:对照最初的需求、'
+          '已经完成的全部操作与工具结果,判断任务是否真的全部完成。\n'
+          '只输出一行结论,格式必须是「结论:已完成」或「结论:未完成」;'
+          '未完成时在结论后另起一行写明还缺哪些工作。不要调用任何工具。',
+    });
+    audit['messages'] = msgs;
+    audit['stream'] = false;
+    audit.remove('tools');
+    audit.remove('tool_choice');
+    audit.remove('stream_options');
+    final auditHeaders = Map<String, String>.from(headers)
+      ..['accept'] = 'application/json';
+
+    UpstreamResult result;
+    try {
+      result = await upstream.send(
+        method: 'POST',
+        path: '/v1/chat/completions',
+        headers: auditHeaders,
+        body: utf8.encode(jsonEncode(audit)),
+        stream: false,
+        attemptLimit: 1,
+        cancel: session.cancel,
+      );
+    } catch (e) {
+      log.warn('自动续流审计第 $round/3 轮请求失败: $e');
+      return null;
+    }
+    if (session.isCancelled) throw const ClientGoneAbort();
+    if (result.status < 200 || result.status >= 300) {
+      log.warn('自动续流审计第 $round/3 轮上游返回 ${result.status}');
+      return null;
+    }
+    // 上游 2xx 一律以流式返回(bodyBytes 为空),审计请求需要自己读完响应体;
+    // 上限 2MB 防止异常大响应拖住审计。
+    var bodyBytes = result.bodyBytes;
+    if (bodyBytes == null && result.stream != null) {
+      final builder = BytesBuilder(copy: false);
+      try {
+        await for (final chunk in result.stream!.timeout(
+          const Duration(seconds: 60),
+        )) {
+          builder.add(chunk);
+          if (builder.length > 2 * 1024 * 1024) break;
+        }
+      } catch (e) {
+        log.warn('自动续流审计第 $round/3 轮读取失败: $e');
+        return null;
+      } finally {
+        result.detachCancel?.call();
+      }
+      bodyBytes = builder.takeBytes();
+    }
+    if (bodyBytes == null || bodyBytes.isEmpty) {
+      log.warn('自动续流审计第 $round/3 轮响应为空');
+      return null;
+    }
+    var content = '';
+    try {
+      final decoded = jsonDecode(utf8.decode(bodyBytes, allowMalformed: true));
+      if (decoded is Map) {
+        final choices = decoded['choices'];
+        if (choices is List && choices.isNotEmpty && choices.first is Map) {
+          final msg = (choices.first as Map)['message'];
+          if (msg is Map) content = (msg['content'] ?? '').toString();
+        }
+      }
+    } catch (e) {
+      log.warn('自动续流审计第 $round/3 轮响应解析失败: $e');
+      return null;
+    }
+    log.info(
+      '自动续流审计第 $round/3 轮结论: '
+      '"${content.length > 160 ? '${content.substring(0, 160)}…' : content}"',
+    );
+    // 先判「未完成」:像「未完成,请继续」这类回答里也含「完成」二字。
+    if (content.contains('未完成')) return false;
+    if (content.contains('已完成')) return true;
+    return null;
+  }
+
+  static String _loopRetryPrompt(String detail, String excerpt) =>
+      '检测到你刚才的回复陷入了重复循环($detail),重复片段摘录如下:\n'
+      '$excerpt\n'
+      '请立即停止重复:不要复述已输出内容,换一种方式直接继续完成任务,'
+      '需要调工具就直接调工具。';
+
+  /// 在请求体末尾追加一条 user 消息(循环纠偏 / 自动续跑)。
+  static List<int> _bodyWithUserMessage(
+    List<int> body,
+    String text, {
+    bool? stream,
+  }) {
+    try {
+      final decoded = jsonDecode(utf8.decode(body));
+      if (decoded is! Map<String, dynamic>) return body;
+      final messages = decoded['messages'];
+      final list = messages is List
+          ? List<dynamic>.from(messages)
+          : <dynamic>[];
+      list.add({'role': 'user', 'content': text});
+      decoded['messages'] = list;
+      if (stream != null) decoded['stream'] = stream;
+      return utf8.encode(jsonEncode(decoded));
+    } catch (_) {
+      return body;
     }
   }
 
@@ -510,6 +1663,7 @@ class ProxyServer {
       'retried': retriedRequests,
       'stream': streamRequests,
       'keepalive': keepaliveSent,
+      'loopBreaks': loopBreaks,
     },
     'keys': pool.stats(),
   };
@@ -530,7 +1684,8 @@ class ProxyServer {
   Future<void> _json(HttpResponse res, int status, Object body) async {
     res.statusCode = status;
     res.headers.contentType = ContentType.json;
-    res.write(jsonEncodeSafe(body));
+    // 同 SSE:默认 latin1 编码写不了中文,直接写 UTF-8 字节
+    res.add(utf8.encode(jsonEncodeSafe(body)));
     await res.close();
   }
 

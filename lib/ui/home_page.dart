@@ -17,8 +17,81 @@ class HomePage extends StatefulWidget {
   State<HomePage> createState() => _HomePageState();
 }
 
+/// 与 macOS Runner(MainFlutterWindow.swift)通信:同步服务运行状态、
+/// 接收窗口关闭请求、确认后放行关闭。其他平台无此原生通道,调用静默失败。
+const _windowChannel = MethodChannel('nim_server/window');
+
 class _HomePageState extends State<HomePage> {
   int _tab = 0;
+  bool? _reportedRunning;
+  bool _closeDialogVisible = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _windowChannel.setMethodCallHandler(_handleWindowCall);
+    widget.controller.addListener(_syncServiceRunning);
+    _syncServiceRunning();
+  }
+
+  @override
+  void dispose() {
+    widget.controller.removeListener(_syncServiceRunning);
+    _windowChannel.setMethodCallHandler(null);
+    super.dispose();
+  }
+
+  /// 服务状态变化时同步给原生窗口,供 windowShouldClose 判定是否拦截。
+  void _syncServiceRunning() {
+    final running = widget.controller.serviceRunning;
+    if (running == _reportedRunning) return;
+    _reportedRunning = running;
+    _windowChannel
+        .invokeMethod<void>('setServiceRunning', running)
+        .catchError((_) {}); // 非 macOS 无原生实现,忽略 MissingPluginException
+  }
+
+  Future<void> _handleWindowCall(MethodCall call) async {
+    if (call.method != 'closeRequested' || _closeDialogVisible) return;
+    _closeDialogVisible = true;
+    final c = widget.controller;
+    c.log.info('点击关闭窗口:服务运行中,已拦截并弹窗确认');
+    try {
+      final leave = await showDialog<bool>(
+        context: context,
+        barrierDismissible: false,
+        builder: (ctx) => AlertDialog(
+          title: const Text('服务正在运行'),
+          content: const Text(
+            '关闭窗口会停止本地代理服务,所有正在使用该地址的客户端将立即断开连接。\n\n确定要停止服务并退出吗?',
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.of(ctx).pop(false),
+              child: const Text('取消'),
+            ),
+            FilledButton(
+              style: FilledButton.styleFrom(
+                backgroundColor: AppTheme.danger,
+                foregroundColor: Colors.white,
+              ),
+              onPressed: () => Navigator.of(ctx).pop(true),
+              child: const Text('停止服务并退出'),
+            ),
+          ],
+        ),
+      );
+      if (leave != true) {
+        c.log.info('已取消关闭窗口,服务保持运行');
+        return;
+      }
+      await c.stopService();
+      if (!mounted) return;
+      await _windowChannel.invokeMethod<void>('closeWindow');
+    } finally {
+      _closeDialogVisible = false;
+    }
+  }
 
   static const _tabs = [
     ('服务', Icons.dns_outlined),

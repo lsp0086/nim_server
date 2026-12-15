@@ -73,6 +73,7 @@ class AppController extends ChangeNotifier {
       modelsProvider: _modelsForServer,
       maxConcurrentRequests: config.maxConcurrentRequests,
       streamIdleTimeout: Duration(seconds: config.streamIdleTimeoutSeconds),
+      autoContinueStream: config.autoContinueStream,
       virtualModels: config.virtualModels,
     );
     // keysDir 留空 = 自动探测,不做持久化(见 keysDir 字段注释)
@@ -211,7 +212,8 @@ class AppController extends ChangeNotifier {
       ..port = config.port
       ..apiKey = config.apiKey
       ..maxConcurrentRequests = config.maxConcurrentRequests
-      ..streamIdleTimeout = Duration(seconds: config.streamIdleTimeoutSeconds);
+      ..streamIdleTimeout = Duration(seconds: config.streamIdleTimeoutSeconds)
+      ..autoContinueStream = config.autoContinueStream;
     upstream
       ..maxAttempts = config.maxAttempts
       ..retryInterval = Duration(seconds: config.retryIntervalSeconds)

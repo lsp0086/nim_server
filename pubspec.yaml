@@ -31,16 +31,9 @@ dependencies:
   flutter:
     sdk: flutter
 
-  # The following adds the Cupertino Icons font to your application.
-  # Use with the CupertinoIcons class for iOS style icons.
-  cupertino_icons: ^1.0.8
-
 dev_dependencies:
   flutter_test:
     sdk: flutter
-
-  # 全平台启动器图标生成:从一张 PNG/SVG 生成 macOS/Windows/Linux 图标
-  flutter_launcher_icons: ^0.13.1
 
   # The "flutter_lints" package below contains a set of recommended lints to
   # encourage good coding practices. The lint set provided by the package is
@@ -91,15 +84,5 @@ flutter:
   # For details regarding fonts from package dependencies,
   # see https://flutter.dev/to/font-from-package
 
-# 全平台启动器图标:一张主图生成 macOS / Windows 图标。
-# 注意:flutter_launcher_icons(0.13/0.14)均不支持 Linux,
-# Linux 端由 tool/embed_linux_icon.dart 单独生成并自动接线,无需手工声明。
-flutter_launcher_icons:
-  image_path: "assets/icon/app_icon.png"
-  macos:
-    generate: true
-    image_path: "assets/icon/app_icon.png"
-  windows:
-    generate: true
-    icon_size: 256
-    image_path: "assets/icon/app_icon.png"
+# 全平台启动器图标:改 SVG 后跑 ./tool/gen_icons.command 一键完成
+# (macOS appiconset + Windows 多尺寸 ICO + Linux 内嵌接线,零第三方依赖)。

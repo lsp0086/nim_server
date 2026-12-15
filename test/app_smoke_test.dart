@@ -6,13 +6,17 @@ import 'package:nim_server/core/config_store.dart';
 import 'package:nim_server/core/nim_catalog.dart';
 import 'package:nim_server/services/app_controller.dart';
 import 'package:nim_server/ui/app.dart';
+import 'package:nim_server/ui/pages/logs_page.dart';
 
 AppController _fakeController() {
   final c = AppController();
   c.config = AppConfig();
   c.models = [
     NimModel(
-        id: 'nvidia/nemotron-3.5-bolt-e4b', publisher: 'nvidia', isFree: true),
+      id: 'nvidia/nemotron-3.5-bolt-e4b',
+      publisher: 'nvidia',
+      isFree: true,
+    ),
     NimModel(id: 'google/gemma-3-4b-it', publisher: 'google', isFree: false),
   ];
   c.modelResult = ModelRefreshResult(
@@ -67,5 +71,44 @@ void main() {
     await tester.tap(find.text('日志'));
     await tester.pump();
     expect(find.text('运行日志'), findsOneWidget);
+  });
+
+  testWidgets('日志搜索:命中计数 + 上下跳转 + 无匹配提示', (tester) async {
+    tester.view.physicalSize = const Size(1600, 1200);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.reset);
+
+    final c = _fakeController();
+    c.log.info('启动代理');
+    c.log.error('上游 503 kimi-k3.1-pro');
+    c.log.info('普通日志');
+    c.log.warn('换 Key 重试 kimi-k3.1-pro');
+
+    await tester.pumpWidget(NimServerApp(controller: c));
+    await tester.pump();
+    await tester.tap(find.text('日志'));
+    await tester.pump();
+
+    final searchField = find.descendant(
+      of: find.byType(LogsPage),
+      matching: find.byType(TextField),
+    );
+    await tester.enterText(searchField, 'kimi');
+    await tester.pumpAndSettle();
+    // 默认定位到最新一条命中
+    expect(find.text('2/2'), findsOneWidget);
+
+    await tester.tap(find.byTooltip('上一处匹配'));
+    await tester.pumpAndSettle();
+    expect(find.text('1/2'), findsOneWidget);
+
+    await tester.enterText(searchField, '不存在的词');
+    await tester.pumpAndSettle();
+    expect(find.text('无匹配'), findsOneWidget);
+
+    // 清空搜索词后恢复全部日志
+    await tester.enterText(searchField, '');
+    await tester.pumpAndSettle();
+    expect(find.text('无匹配'), findsNothing);
   });
 }

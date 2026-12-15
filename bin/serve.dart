@@ -95,6 +95,7 @@ Future<void> main(List<String> args) async {
     modelsProvider: modelsProvider,
     maxConcurrentRequests: config.maxConcurrentRequests,
     streamIdleTimeout: Duration(seconds: config.streamIdleTimeoutSeconds),
+    autoContinueStream: config.autoContinueStream,
     virtualModels: config.virtualModels,
   );
 
