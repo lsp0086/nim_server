@@ -178,6 +178,7 @@ class NimUpstream {
     int lastStatus = 503;
     List<int>? lastErrorBody;
     var attempts = 0;
+    var identicalStreak = 0; // 校验类 4xx 连续相同错误(状态码+错误体)次数
 
     KeyInfo? heldKey; // 当前持有的 Key(不换 Key 时跨尝试复用)
     var holding = false;
@@ -245,6 +246,8 @@ class NimUpstream {
         }
 
         // 非 2xx:读掉错误体后按策略决定换不换 Key,间隔 retryInterval 再试
+        final prevStatus = lastStatus;
+        final prevBody = lastErrorBody;
         lastErrorBody = await _drain(res);
         lastStatus = res.statusCode;
         if (res.statusCode == 429) {
@@ -261,12 +264,33 @@ class NimUpstream {
           lastError = '上游 ${res.statusCode},$_switchMsg';
           if (switchKeyOnRetry) dropHeld();
         } else {
-          // 其余非 2xx(如 400/404):同样重试,Key 本身无过错仅计数
+          // 校验类 4xx(400/404/422 等):确定性错误,与 Key 无关——
+          // 换 Key 毫无意义(实测 422 风暴:轮遍 300 个 Key 仍是同一答案),
+          // 只同 Key 重试(无视 switchKeyOnRetry 设置);连续相同错误达
+          // 上限后提前终止,避免对空气空转几分钟。
           pool.markOk(key);
-          lastError = '上游 ${res.statusCode},$_switchMsg';
-          if (switchKeyOnRetry) dropHeld();
+          lastError = '上游 ${res.statusCode},同 Key 重试';
         }
         onAttempt?.call(attempt, limit, '$lastError (${key.masked})');
+        // 校验类 4xx 连续出现相同错误(同状态码 + 同错误体)达上限:
+        // 确定性失败,提前终止(401/403/429/5xx 不适用——那些换 Key/等待
+        // 后结果确实可能改变)。
+        if (lastStatus >= 400 &&
+            lastStatus < 500 &&
+            lastStatus == prevStatus &&
+            _bytesEqual(lastErrorBody, prevBody)) {
+          identicalStreak++;
+          if (identicalStreak >= _identicalErrorLimit) {
+            onAttempt?.call(
+              attempt,
+              limit,
+              '连续 $identicalStreak 次相同校验错误,提前终止重试',
+            );
+            break;
+          }
+        } else {
+          identicalStreak = 1;
+        }
       } on TimeoutException catch (_) {
         if (cancel?.isCancelled ?? false) break; // 取消导致的 abort 不算 Key 的错
         pool.markError(key);
@@ -336,6 +360,19 @@ class NimUpstream {
 
   /// 重试日志里的换 Key 描述(429 除外,按当前设置)。
   String get _switchMsg => switchKeyOnRetry ? '换 Key 重试' : '同 Key 重试';
+
+  /// 校验类 4xx 连续相同错误(同状态码 + 同错误体)的提前终止阈值。
+  static const int _identicalErrorLimit = 3;
+
+  static bool _bytesEqual(List<int>? a, List<int>? b) {
+    if (a == null || b == null) return false;
+    if (identical(a, b)) return true;
+    if (a.length != b.length) return false;
+    for (var i = 0; i < a.length; i++) {
+      if (a[i] != b[i]) return false;
+    }
+    return true;
+  }
 
   void _applyHeaders(
     HttpClientRequest req,

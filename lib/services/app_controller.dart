@@ -75,6 +75,12 @@ class AppController extends ChangeNotifier {
       streamIdleTimeout: Duration(seconds: config.streamIdleTimeoutSeconds),
       autoContinueStream: config.autoContinueStream,
       virtualModels: config.virtualModels,
+      switchOptionsByAlias: config.switchOptionsByAlias,
+      switchActiveByAlias: config.switchActiveByAlias,
+      onModelSwitched: (alias, from, to) {
+        unawaited(config.save());
+        notifyListeners();
+      },
     );
     // keysDir 留空 = 自动探测,不做持久化(见 keysDir 字段注释)
     log.info('nim_server 初始化完成');
@@ -159,22 +165,29 @@ class AppController extends ChangeNotifier {
     alias = alias.trim();
     if (alias.isEmpty || target.isEmpty) return;
     config.virtualModels[alias] = target;
+    // 可切换别名:目标命中候选时同步停靠下标,保证列表高亮一致
+    final i = config.optionsOf(alias).indexOf(target);
+    if (i >= 0) config.switchActiveByAlias[alias] = i;
     await config.save();
     log.info('虚拟模型 $alias → $target');
     notifyListeners();
   }
 
   Future<void> removeVirtualModel(String alias) async {
+    if (alias == config.switchAlias) return; // Switch 别名不可删
     config.virtualModels.remove(alias);
+    config.switchOptionsByAlias.remove(alias);
+    config.switchActiveByAlias.remove(alias);
     await config.save();
     notifyListeners();
   }
 
-  /// 翻转 Switch 指向(optionA ↔ optionB)。
-  Future<void> flipSwitch() async {
-    config.flipSwitch();
+  /// 翻转指定别名(默认 Switch 别名)在当前候选间的停靠位置。
+  Future<void> flipSwitch([String? alias]) async {
+    final a = alias ?? config.switchAlias;
+    config.flipSwitch(a);
     await config.save();
-    log.info('Switch 模型 ${config.switchAlias} → ${config.switchTarget}');
+    log.info('Switch 模型 $a → ${config.virtualModels[a]}');
     notifyListeners();
   }
 
@@ -189,13 +202,67 @@ class AppController extends ChangeNotifier {
     notifyListeners();
   }
 
+  /// 登记某别名的切换候选并停靠到 activeIndex(≥1 个即可,
+  /// ≥2 个时界面判定为「可切换」)。
+  Future<void> setSwitchOptions(
+    String alias,
+    List<String> options,
+    int activeIndex,
+  ) async {
+    if (options.isEmpty) return;
+    config.switchOptionsByAlias[alias] = List<String>.from(options);
+    final idx = activeIndex.clamp(0, options.length - 1);
+    config.switchActiveByAlias[alias] = idx;
+    config.virtualModels[alias] = options[idx];
+    await config.save();
+    notifyListeners();
+  }
+
+  /// 给别名追加一个切换候选(重复则忽略)。
+  Future<void> addSwitchTarget(String alias, String target) async {
+    final options = [...config.optionsOf(alias)];
+    if (options.contains(target)) return;
+    options.add(target);
+    await setSwitchOptions(alias, options, config.activeIndexOf(alias));
+  }
+
+  /// 删除别名的一个切换候选(至少保留 1 个;停靠点换算:删在停靠点前
+  /// 则前移,删的正是停靠点则回落到余下第一个)。
+  Future<void> removeSwitchTarget(String alias, String target) async {
+    final options = config.optionsOf(alias);
+    if (options.length <= 1) return;
+    final removedAt = options.indexOf(target);
+    if (removedAt < 0) return;
+    final parked = config.activeIndexOf(alias);
+    final nextIdx = removedAt < parked
+        ? parked - 1
+        : (removedAt == parked ? 0 : parked);
+    final next = options.where((t) => t != target).toList();
+    await setSwitchOptions(alias, next, nextIdx);
+  }
+
+  /// 取消别名的可切换属性(回落为单目标映射,保留当前指向)。
+  Future<void> clearSwitchAlias(String alias) async {
+    if (config.switchOptionsByAlias.remove(alias) == null) return;
+    config.switchActiveByAlias.remove(alias);
+    await config.save();
+    notifyListeners();
+  }
+
   /// 重命名 Switch 别名(同步虚拟模型表)。
   Future<void> renameSwitchAlias(String newAlias) async {
     newAlias = newAlias.trim();
     if (newAlias.isEmpty || newAlias == config.switchAlias) return;
     config.virtualModels.remove(config.switchAlias);
+    // 迁移候选映射
+    final opts = config.switchOptionsByAlias.remove(config.switchAlias);
+    final idx = config.switchActiveByAlias.remove(config.switchAlias);
+    if (opts != null) config.switchOptionsByAlias[newAlias] = opts;
+    if (idx != null) config.switchActiveByAlias[newAlias] = idx;
     config.switchAlias = newAlias;
-    config.switchTarget = config.switchOptions[config.switchActiveIndex];
+    config.switchTarget = config.switchOptions.isNotEmpty
+        ? config.switchOptions[config.switchActiveIndex]
+        : (config.virtualModels[newAlias] ?? '');
     await config.save();
     notifyListeners();
   }

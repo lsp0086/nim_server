@@ -1112,6 +1112,132 @@ void main() {
       final health = await _get(port: server.boundPort, path: '/health');
       expect(health.status, 200);
     });
+
+    test('客户端断开(FIN)后立即停止非流式重试:不空转到耗尽,Key 全部归还', () async {
+      final fake = FakeUpstream(
+        alwaysStatus: 503,
+        delay: const Duration(milliseconds: 100),
+      );
+      await fake.start();
+      addTearDown(fake.stop);
+      final dir = await _keysDir(4);
+      addTearDown(() => Directory(dir).delete(recursive: true));
+
+      final pool = KeyPool();
+      expect(await pool.loadFromDir(dir), 4);
+      final log = LogStore();
+      final server = await _startServer(
+        pool: pool,
+        upstreamOrigin: 'http://127.0.0.1:${fake.server.port}',
+        log: log,
+        maxAttempts: 10,
+        retryInterval: const Duration(milliseconds: 500),
+      );
+      addTearDown(server.stop);
+
+      // 裸 socket 发非流式请求(无 stream 标记):上游持续 503 时旧实现会
+      // 一路重试 10 次(约 6 秒)。现在代理读侧感知对端关闭(FIN/RST),
+      // 客户端 destroy 后应立即中止重试——这正是 IDE 断开后重试风暴的场景。
+      final socket = await Socket.connect('127.0.0.1', server.boundPort);
+      addTearDown(socket.destroy);
+      final payload = utf8.encode('{"model":"m"}');
+      socket.write(
+        'POST /v1/chat/completions HTTP/1.1\r\n'
+        'Host: 127.0.0.1:${server.boundPort}\r\n'
+        'Authorization: Bearer sk-test-key\r\n'
+        'Content-Type: application/json\r\n'
+        'Content-Length: ${payload.length}\r\n'
+        '\r\n',
+      );
+      socket.add(payload);
+      await socket.flush();
+
+      // 等第一次上游尝试已经发出(请求体已被读走并转发),再断开连接
+      final firstDeadline = DateTime.now().add(const Duration(seconds: 2));
+      while (fake.totalRequests == 0 &&
+          DateTime.now().isBefore(firstDeadline)) {
+        await Future<void>.delayed(const Duration(milliseconds: 10));
+      }
+      expect(fake.totalRequests, 1);
+      socket.destroy();
+
+      // 断开确认(日志留痕);若断连检测失效,重试会继续打上游
+      final detectDeadline = DateTime.now().add(const Duration(seconds: 3));
+      var detected = false;
+      while (DateTime.now().isBefore(detectDeadline)) {
+        final messages = log.entries.map((e) => e.message);
+        if (messages.any((m) => m.contains('客户端连接已断开'))) {
+          detected = true;
+          break;
+        }
+        await Future<void>.delayed(const Duration(milliseconds: 20));
+      }
+      expect(detected, true, reason: '3s 内未检测到客户端断开(日志无断连记录)');
+
+      // 断开后最多再补一次在途尝试(远小于 maxAttempts=10)
+      expect(fake.totalRequests, lessThanOrEqualTo(2), reason: '断开后仍在消耗重试预算');
+
+      // Key 全部归还、闸门清空、断开计数入账
+      final exitDeadline = DateTime.now().add(const Duration(seconds: 2));
+      while (DateTime.now().isBefore(exitDeadline)) {
+        final keys = _stats(server)['keys'] as Map;
+        final conc = _stats(server)['concurrency'] as Map;
+        if (keys['inFlight'] == 0 && conc['active'] == 0) break;
+        await Future<void>.delayed(const Duration(milliseconds: 20));
+      }
+      expect((_stats(server)['keys'] as Map)['inFlight'], 0);
+      expect((_stats(server)['concurrency'] as Map)['active'], 0);
+      final req = _stats(server)['requests'] as Map;
+      expect(req['disconnects'], greaterThanOrEqualTo(1));
+
+      // 服务本身仍然可用
+      final health = await _get(port: server.boundPort, path: '/health');
+      expect(health.status, 200);
+    });
+
+    test('422 连续相同错误提前终止:不换 Key、不空转到耗尽,错误体入日志', () async {
+      final fake = FakeUpstream(
+        alwaysStatus: 422,
+        delay: const Duration(milliseconds: 30),
+      );
+      await fake.start();
+      addTearDown(fake.stop);
+      final dir = await _keysDir(2);
+      addTearDown(() => Directory(dir).delete(recursive: true));
+
+      final pool = KeyPool();
+      expect(await pool.loadFromDir(dir), 2);
+      final log = LogStore();
+      final server = await _startServer(
+        pool: pool,
+        upstreamOrigin: 'http://127.0.0.1:${fake.server.port}',
+        log: log,
+        maxAttempts: 10,
+        retryInterval: const Duration(milliseconds: 100),
+        switchKeyOnRetry: true, // 校验类错误无视此设置,不换 Key
+      );
+      addTearDown(server.stop);
+
+      final r = await _post(
+        port: server.boundPort,
+        body: '{"model":"m","messages":[]}',
+      );
+
+      // 连续 3 次相同校验错误即提前终止(而不是 10 次全轮一遍)
+      expect(r.status, 422, reason: r.body);
+      expect(fake.totalRequests, 3);
+      // 只用了一个 Key:校验错误与 Key 无关,换 Key 毫无意义
+      expect(fake.keyAttempts.length, 1);
+      // 错误体摘要已写进日志(修掉「日志只有状态码、原始报错无处可查」)
+      final messages = log.entries.map((e) => e.message).join('\n');
+      expect(messages, contains('上游错误体'));
+      expect(messages, contains('upstream unavailable'));
+      // Key 归还、闸门清空
+      final keys = _stats(server)['keys'] as Map;
+      expect(keys['inFlight'], 0);
+      final conc = _stats(server)['concurrency'] as Map;
+      expect(conc['active'], 0);
+    });
   });
 }
 

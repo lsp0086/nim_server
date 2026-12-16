@@ -22,13 +22,19 @@ class AppConfig {
     Map<String, String>? virtualModelsInit,
     this.switchAlias = 'nim-switch',
     List<String>? switchOptionsInit,
-    this.switchActiveIndex = 0,
-  }) : virtualModels = virtualModelsInit ?? <String, String>{},
-       switchOptions =
-           switchOptionsInit ??
-           ['nvidia/nemotron-3.5-bolt-e4b', 'moonshotai/kimi-k3.1-pro'] {
+    int switchActiveIndex = 0,
+    int switchActiveIndexInit = 0,
+  }) : virtualModels = virtualModelsInit ?? <String, String>{} {
+    final activeInit = switchActiveIndexInit != 0
+        ? switchActiveIndexInit
+        : switchActiveIndex;
+    // 切换候选按别名登记;默认只给 Switch 别名一份 A/B 候选
+    switchOptionsByAlias[switchAlias] = switchOptionsInit ??
+        ['nvidia/nemotron-3.5-bolt-e4b', 'moonshotai/kimi-k3.1-pro'];
+    switchActiveByAlias[switchAlias] = activeInit;
     // 保证 Switch 别名始终有指向(自定义表未包含该别名时补默认目标)
-    virtualModels[switchAlias] ??= switchOptions[switchActiveIndex];
+    virtualModels[switchAlias] ??=
+        switchOptionsByAlias[switchAlias]![switchActiveByAlias[switchAlias]!];
   }
 
   String host;
@@ -66,7 +72,7 @@ class AppConfig {
   /// 防止上游挂死占住连接。
   int streamIdleTimeoutSeconds;
 
-  /// 自动续流:流式收尾不再弹用户确认(假审批),改由 AI 连审 3 轮;
+  /// 自动续流:流式收尾不再弹用户确认(假审批),改由 AI �连审 3 轮;
   /// 任一轮判未完成直接续跑拼接,三轮全过才收尾。
   bool autoContinueStream;
 
@@ -77,19 +83,46 @@ class AppConfig {
 
   /// Switch 模型:一个别名在两个目标之间切换(界面开关即翻转)。
   String switchAlias;
-  List<String> switchOptions;
-  int switchActiveIndex;
+
+  /// 切换候选:别名 → 候选真实模型列表(任意虚拟模型别名都可登记;
+  /// 列表 ≥2 个即视为「可切换」,界面点「切换」即在候选间翻转)。
+  Map<String, List<String>> switchOptionsByAlias = <String, List<String>>{};
+
+  /// 各可切换别名当前停靠的候选下标。
+  Map<String, int> switchActiveByAlias = <String, int>{};
+
+  /// 兼容旧字段:读写 switchAlias 专属的候选列表 / 当前下标。
+  List<String> get switchOptions =>
+      switchOptionsByAlias[switchAlias] ?? const <String>[];
+  set switchOptions(List<String> v) =>
+      switchOptionsByAlias[switchAlias] = List<String>.from(v);
+
+  int get switchActiveIndex => switchActiveByAlias[switchAlias] ?? 0;
+  set switchActiveIndex(int v) => switchActiveByAlias[switchAlias] = v;
+
+  /// 某别名的切换候选列表(未登记返回空)。
+  List<String> optionsOf(String alias) =>
+      switchOptionsByAlias[alias] ?? const <String>[];
+
+  /// 某别名当前停靠的候选下标。
+  int activeIndexOf(String alias) => switchActiveByAlias[alias] ?? 0;
+
+  /// 别名是否有 ≥2 个候选(可切换)。
+  bool isSwitchable(String alias) => optionsOf(alias).length >= 2;
 
   /// Switch 当前指向的别名(永远等于 switchAlias)。
   String get switchTarget => virtualModels[switchAlias] ?? '';
 
   set switchTarget(String model) => virtualModels[switchAlias] = model;
 
-  /// 翻转 Switch 指向(0 ↔ 1),同步虚拟模型表。
-  void flipSwitch() {
-    if (switchOptions.length < 2) return;
-    switchActiveIndex = (switchActiveIndex + 1) % switchOptions.length;
-    virtualModels[switchAlias] = switchOptions[switchActiveIndex];
+  /// 翻转指定别名(默认 switchAlias)在当前候选间的停靠位置。
+  void flipSwitch([String? alias]) {
+    final a = alias ?? switchAlias;
+    final options = switchOptionsByAlias[a];
+    if (options == null || options.length < 2) return;
+    final idx = (switchActiveByAlias[a]! + 1) % options.length;
+    switchActiveByAlias[a] = idx;
+    virtualModels[a] = options[idx];
   }
 
   static Future<AppConfig> load() async {
@@ -107,7 +140,7 @@ class AppConfig {
             json['autoRefreshModels'] as bool? ?? config.autoRefreshModels;
         config.refreshIntervalSeconds =
             json['refreshIntervalSeconds'] as int? ??
-            config.refreshIntervalSeconds;
+                config.refreshIntervalSeconds;
         config.maxAttempts = (json['maxAttempts'] as int? ?? config.maxAttempts)
             .clamp(1, 50);
         config.retryIntervalSeconds =
@@ -137,16 +170,53 @@ class AppConfig {
         }
         config.switchAlias =
             json['switchAlias'] as String? ?? config.switchAlias;
-        final so = json['switchOptions'];
-        if (so is List && so.length >= 2) {
-          config.switchOptions = so.map((e) => e.toString()).toList();
+        // 切换候选:先清掉构造函数里的默认登记(避免自定义 switchAlias
+        // 残留默认别名的幽灵条目),再从文件重建
+        config.switchOptionsByAlias = {};
+        config.switchActiveByAlias = {};
+        // 新格式按别名映射;旧格式(switchOptions/switchActiveIndex
+        // 仅描述 switchAlias)整体迁移进来
+        final soByAlias = json['switchOptionsByAlias'];
+        if (soByAlias is Map) {
+          config.switchOptionsByAlias = soByAlias.map((k, v) => MapEntry(
+                k.toString(),
+                (v as List).map((e) => e.toString()).toList(),
+              ));
         }
-        config.switchActiveIndex =
-            (json['switchActiveIndex'] as int? ?? config.switchActiveIndex)
-                .clamp(0, config.switchOptions.length - 1);
-        // 以当前开关位置为准自愈虚拟模型表
-        config.virtualModels[config.switchAlias] =
-            config.switchOptions[config.switchActiveIndex];
+        final saByAlias = json['switchActiveByAlias'];
+        if (saByAlias is Map) {
+          config.switchActiveByAlias = saByAlias.map(
+            (k, v) => MapEntry(k.toString(), v is int ? v : 0),
+          );
+        }
+        final so = json['switchOptions'];
+        if (so is List && so.isNotEmpty) {
+          config.switchOptionsByAlias[config.switchAlias] =
+              so.map((e) => e.toString()).toList();
+        }
+        final saIdx = json['switchActiveIndex'];
+        if (saIdx is int) {
+          config.switchActiveByAlias[config.switchAlias] = saIdx;
+        }
+        // 文件里完全没有切换候选时,给 Switch 别名一份默认 A/B
+        if (!config.switchOptionsByAlias.containsKey(config.switchAlias)) {
+          config.switchOptionsByAlias[config.switchAlias] = [
+            'nvidia/nemotron-3.5-bolt-e4b',
+            'moonshotai/kimi-k3.1-pro',
+          ];
+        }
+        config.switchActiveByAlias.putIfAbsent(config.switchAlias, () => 0);
+        // 以各别名当前停靠位置自愈虚拟模型表
+        for (final e in config.switchOptionsByAlias.entries) {
+          final options = e.value;
+          if (options.isEmpty) continue;
+          final idx = (config.switchActiveByAlias[e.key] ?? 0).clamp(
+            0,
+            options.length - 1,
+          );
+          config.switchActiveByAlias[e.key] = idx;
+          config.virtualModels[e.key] = options[idx];
+        }
       }
     } catch (_) {
       // 配置损坏时使用默认值
@@ -177,6 +247,8 @@ class AppConfig {
         'switchAlias': switchAlias,
         'switchOptions': switchOptions,
         'switchActiveIndex': switchActiveIndex,
+        'switchOptionsByAlias': switchOptionsByAlias,
+        'switchActiveByAlias': switchActiveByAlias,
       }),
     );
   }

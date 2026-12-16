@@ -4,6 +4,7 @@ import 'dart:io';
 import 'dart:typed_data';
 
 import 'key_pool.dart';
+import 'client_link.dart';
 import 'log_store.dart';
 import 'nim_catalog.dart';
 import 'nim_upstream.dart';
@@ -117,9 +118,14 @@ class ProxyServer {
     this.streamKeepaliveInterval = const Duration(seconds: 2),
     this.autoContinueStream = false,
     Map<String, String>? virtualModels,
+    Map<String, List<String>>? switchOptionsByAlias,
+    Map<String, int>? switchActiveByAlias,
+    this.onModelSwitched,
   }) : _gate = RequestGate(maxConcurrentRequests.clamp(1, 2000)),
        _maxConcurrentRequests = maxConcurrentRequests.clamp(1, 2000),
-       virtualModels = virtualModels ?? <String, String>{};
+       virtualModels = virtualModels ?? <String, String>{},
+       switchOptionsByAlias = switchOptionsByAlias ?? <String, List<String>>{},
+       switchActiveByAlias = switchActiveByAlias ?? <String, int>{};
 
   String host;
   int port;
@@ -133,6 +139,15 @@ class ProxyServer {
 
   /// 虚拟模型表(别名 → 真实模型),引用传入,界面改动即时生效。
   final Map<String, String> virtualModels;
+
+  /// 切换候选表(别名 → 候选真实模型列表),引用传入。
+  final Map<String, List<String>> switchOptionsByAlias;
+
+  /// 各可切换别名当前停靠下标,引用传入。
+  final Map<String, int> switchActiveByAlias;
+
+  /// 模型切换回调(供界面刷新 / 持久化)。
+  void Function(String alias, String from, String to)? onModelSwitched;
 
   /// 自动续流:流式收尾不再弹用户确认(假审批),改由 AI 连审 3 轮;
   /// 任一轮判未完成就自动续跑拼接(最多 2 轮),三轮全过才收尾。
@@ -170,7 +185,7 @@ class ProxyServer {
 
   /// 单次 SSE 写 + flush 的最长时间:客户端静默断开时底层 flush 可能永远
   /// 不完成,超时即判定客户端已断开,停止上游重试并释放并发。
-  Duration sseFlushTimeout = SerializedSseWriter.defaultFlushTimeout;
+  Duration sseFlushTimeout = ClientLink.defaultFlushTimeout;
 
   HttpServer? _server;
   bool get isRunning => _server != null;
@@ -194,6 +209,7 @@ class ProxyServer {
   int streamRequests = 0;
   int keepaliveSent = 0; // 发出的虚假心跳条数(SSE 注释)
   int loopBreaks = 0; // 检测到模型循环并掐断上游的次数
+  int clientDisconnects = 0; // 读侧感知到客户端断开并中止重试的次数
 
   Future<void> start() async {
     if (_server != null) return;
@@ -339,23 +355,39 @@ class ProxyServer {
     _sessions.add(session);
     // 停止过程中刚被接受的请求:直接取消,不再发起上游调用
     if (_stopping) session.abort('服务停止');
-    // 客户端提前断开时 res.done 会以错误收尾:立即取消会话,停止上游
-    // 重试/在途流(流式请求的心跳写失败也会触发,见 _startKeepalive)。
-    unawaited(
-      res.done.then<void>(
-        (_) {},
-        onError: (Object _) => session.abort('客户端连接已断开'),
-      ),
-    );
 
     final totalSw = Stopwatch()..start(); // 全流程:上传 → 上游 → 转发回客户端
     final uploadSw = Stopwatch()..start(); // 读客户端请求体(上传)耗时
     Timer? keepalive;
-    SerializedSseWriter? writer;
+    ClientLink? link;
     var gateAcquired = false;
     try {
       final rawBytes = await _readBody(req);
       uploadSw.stop();
+
+      // 接管客户端连接(client_link.dart):读侧监听对端 FIN/RST,可靠感知
+      // 断开;写侧手写 HTTP 响应,写失败/挂起真实可测。dart:io 的 HTTP 层
+      // 对断开是静默的(res.done 不完成、写瞬间假成功),不接管就无法在
+      // 客户端离开后停止上游重试(实测:IDE 断开后 422 重试风暴照跑 50 次)。
+      link = await ClientLink.attach(
+        res,
+        flushTimeout: sseFlushTimeout,
+        chunked: req.protocolVersion != 'HTTP/1.0',
+        onGone: () {
+          if (session.isCancelled || session.done.isCompleted) return;
+          clientDisconnects++;
+          // 读侧感知(FIN/RST)或写侧失败统一走这里:留下断连痕迹,
+          // 上层(发送循环/心跳)看到会话取消后立即停止重试与在途流。
+          log.warn('${session.label} 客户端连接已断开,停止上游重试/在途流');
+          session.abort('客户端连接已断开');
+        },
+      );
+      if (link == null) {
+        log.error('客户端连接接管失败,放弃 ${req.method} $path');
+        session.abort('连接接管失败');
+        return;
+      }
+
       final rewrite = _applyVirtualModel(rawBytes);
       final headers = <String, String>{};
       req.headers.forEach((k, v) {
@@ -368,26 +400,14 @@ class ProxyServer {
       // 排队等并发闸门 / 等上游首字节 / 换 Key 重试 / 中途重开期间,客户端
       // 始终有字节可收,不会因为长时间静默而判定超时。
       if (isStream) {
-        writer = SerializedSseWriter(res, flushTimeout: sseFlushTimeout);
-        res.statusCode = 200;
-        res.headers.contentType = ContentType(
-          'text',
-          'event-stream',
-          charset: 'utf8',
-        );
-        res.headers.set(HttpHeaders.cacheControlHeader, 'no-cache');
-        res.headers.set('X-Accel-Buffering', 'no'); // 防反向代理把整段攒起来
-        // 关闭响应输出缓冲:否则 dart:io 会把小 chunk 攒到 ~8KB 边界
-        //(或直到 close)才发给客户端,SSE 事件会成"突发"而不是逐条到达。
-        // 注意:必须在写出响应头之前设置。
-        res.bufferOutput = false;
-        try {
-          await res.flush().timeout(sseFlushTimeout);
-        } catch (_) {
-          // 客户端已断开(flush 挂住 / 连接失效):继续往下走,
-          // 由后续写失败与心跳确认尽早收尾并释放并发。
-        }
-        keepalive = _startKeepalive(writer.write, session);
+        // 头提交失败只说明客户端已断开:继续往下走,由读侧断开监听与
+        // 心跳/回写失败确认后收尾(与旧实现行为一致)。
+        await link.writeHead(200, {
+          'content-type': 'text/event-stream; charset=utf-8',
+          'cache-control': 'no-cache',
+          'x-accel-buffering': 'no', // 防反向代理把整段攒起来
+        }, chunked: true);
+        keepalive = _startKeepalive(link.write, session);
       }
 
       // 并发闸门:限制同时在上途的请求数。本地接口(/health 等)不走这里,
@@ -415,7 +435,7 @@ class ProxyServer {
         if (session.isCancelled) {
           // 服务停止/客户端断开:对端可能已不在,不再写任何响应
           log.info('${session.label} ${session.reason},放弃排队请求');
-          await _closeQuietly(res);
+          link.abort();
           return;
         }
         failedRequests++;
@@ -427,8 +447,7 @@ class ProxyServer {
         );
         if (isStream) {
           // 响应头已提交,状态码改不了:用 in-band SSE 错误事件收尾
-          final w = writer!;
-          await w.write(
+          await link.write(
             _streamErrorEvent(
               429,
               utf8.encode(
@@ -438,10 +457,10 @@ class ProxyServer {
               ),
             ),
           );
-          await w.write('data: [DONE]\n\n');
-          await _closeQuietly(res);
+          await link.write('data: [DONE]\n\n');
+          await link.finish();
         } else {
-          await _json(res, 429, {
+          await link.writeJson(429, {
             'error': {
               'message': 'server busy: too many concurrent upstream requests',
               'type': 'rate_limit_error',
@@ -454,7 +473,7 @@ class ProxyServer {
 
       await _proxyInner(
         req,
-        res,
+        link,
         path,
         rewrite: rewrite,
         headers: headers,
@@ -462,11 +481,13 @@ class ProxyServer {
         totalSw: totalSw,
         uploadSw: uploadSw,
         session: session,
-        writer: writer,
       );
     } finally {
       keepalive?.cancel();
       if (gateAcquired) _gate.release();
+      // 响应未收尾(断开/异常兜底):强制断开,不留半死连接。
+      // 正常路径 finish() 已优雅关闭,这里不会命中。
+      if (link != null && !link.finished) link.abort();
       _sessions.remove(session);
       session.finish();
     }
@@ -474,7 +495,7 @@ class ProxyServer {
 
   Future<void> _proxyInner(
     HttpRequest req,
-    HttpResponse res,
+    ClientLink link,
     String path, {
     required ({List<int> bytes, String? alias}) rewrite,
     required Map<String, String> headers,
@@ -482,30 +503,28 @@ class ProxyServer {
     required Stopwatch totalSw,
     required Stopwatch uploadSw,
     required _ClientSession session,
-    SerializedSseWriter? writer,
   }) async {
     if (isStream) {
       await _proxyStream(
         req,
-        res,
         path,
         rewrite: rewrite,
         headers: headers,
         totalSw: totalSw,
         uploadSw: uploadSw,
         session: session,
-        writer: writer!,
+        writer: link,
       );
     } else {
       await _proxyNonStream(
         req,
-        res,
         path,
         rewrite: rewrite,
         headers: headers,
         totalSw: totalSw,
         uploadSw: uploadSw,
         session: session,
+        link: link,
       );
     }
   }
@@ -513,19 +532,18 @@ class ProxyServer {
   /// 流式分支:客户端连接一旦建立就不再因上游问题断开。
   ///  - 上游假死(空闲超过 streamIdleTimeout)/断流:丢弃该上游连接并重开;
   ///  - 模型复读 / 同工具连调:掐断上游,带纠偏提示重开一次;
-  ///  - 客户端断开(心跳写失败):立即中止上游读取,释放并发;
+  ///  - 客户端断开(读侧 FIN/RST、心跳或回写失败):立即中止上游读取,释放并发;
   ///  - 模型正常收尾:按配置改写成假审批询问,或走自动续流审计;
   ///  - 上游彻底失败:有提问工具就问用户,否则回 in-band SSE 错误 + [DONE]。
   Future<void> _proxyStream(
     HttpRequest req,
-    HttpResponse res,
     String path, {
     required ({List<int> bytes, String? alias}) rewrite,
     required Map<String, String> headers,
     required Stopwatch totalSw,
     required Stopwatch uploadSw,
     required _ClientSession session,
-    required SerializedSseWriter writer,
+    required ClientLink writer,
   }) async {
     final isChat = path == '/v1/chat/completions';
     final meta = isChat ? _inspectRequest(rewrite.bytes) : null;
@@ -576,7 +594,7 @@ class ProxyServer {
       );
       await writer.write('data: [DONE]\n\n');
       success = true;
-      await _closeQuietly(res);
+      await writer.finish();
       downSw.stop();
       successRequests++;
       streamRequests++;
@@ -895,7 +913,7 @@ class ProxyServer {
       } else if (result.status == 429) {
         log.warn(desc);
       } else {
-        log.error(desc);
+        log.error('$desc — 上游错误体: ${_errorBodyDigest(result.bodyBytes)}');
       }
 
       if (!roundOk) {
@@ -1028,7 +1046,7 @@ class ProxyServer {
       break;
     }
 
-    await _closeQuietly(res);
+    await writer.finish();
     downSw.stop();
     if (attemptsUsed > 1 || reopens > 0 || autoContinues > 0) {
       retriedRequests++;
@@ -1050,13 +1068,13 @@ class ProxyServer {
 
   Future<void> _proxyNonStream(
     HttpRequest req,
-    HttpResponse res,
     String path, {
     required ({List<int> bytes, String? alias}) rewrite,
     required Map<String, String> headers,
     required Stopwatch totalSw,
     required Stopwatch uploadSw,
     required _ClientSession session,
+    required ClientLink link,
   }) async {
     final bytes = rewrite.bytes;
     final isChat = path == '/v1/chat/completions';
@@ -1072,7 +1090,7 @@ class ProxyServer {
       log.info('用户已确认任务完成,直接终结 $path');
       if (!session.isCancelled) {
         try {
-          await _json(res, 200, {
+          await link.writeJson(200, {
             'id': 'chatcmpl-$now',
             'object': 'chat.completion',
             'created': now ~/ 1000,
@@ -1093,10 +1111,10 @@ class ProxyServer {
           });
         } catch (e) {
           log.error('写回失败 $path: $e');
-          await _closeQuietly(res);
+          link.abort();
         }
       } else {
-        await _closeQuietly(res);
+        link.abort();
       }
       successRequests++;
       totalSw.stop();
@@ -1137,12 +1155,32 @@ class ProxyServer {
     } else if (result.status == 429) {
       log.warn(desc);
     } else {
-      log.error(desc);
+      log.error('$desc — 上游错误体: ${_errorBodyDigest(result.bodyBytes)}');
     }
 
     if (!session.isCancelled) {
       try {
-        res.statusCode = result.status;
+        // 上游 2xx 一律以流式返回(bodyBytes 为空),非流式语义需要读完整
+        // 响应体后以定长响应回写;上限 64MB 防异常大响应。空闲超时与流式
+        // 同标准:上游中途卡死不拖死客户端连接。
+        var body = result.bodyBytes;
+        if (body == null && result.stream != null) {
+          final raw = streamIdleTimeout > Duration.zero
+              ? result.stream!.timeout(streamIdleTimeout)
+              : result.stream!;
+          final builder = BytesBuilder(copy: false);
+          try {
+            await for (final chunk in raw) {
+              builder.add(chunk);
+              if (builder.length > 64 * 1024 * 1024) break;
+            }
+          } finally {
+            result.detachCancel?.call();
+          }
+          body = builder.takeBytes();
+        }
+        // 逐段转发上游响应头(跳过 hop-by-hop;长度/分帧由本类自己声明)。
+        final respHeaders = <String, String>{};
         result.headers?.forEach((k, v) {
           final lk = k.toLowerCase();
           if (lk == 'content-length' ||
@@ -1150,18 +1188,23 @@ class ProxyServer {
               lk == 'connection') {
             return;
           }
-          res.headers.set(k, v);
+          respHeaders[k] = v.join(', ');
         });
-        if (result.bodyBytes != null) {
-          res.add(result.bodyBytes!);
+        final headOk = await link.writeHead(
+          result.status,
+          respHeaders,
+          contentLength: body?.length ?? 0,
+        );
+        if (headOk && body != null && body.isNotEmpty) {
+          await link.writeBytes(body);
         }
-        await res.close();
+        await link.finish();
       } catch (e) {
         log.error('转发中断 $path: $e');
-        await _closeQuietly(res);
+        link.abort();
       }
     } else {
-      await _closeQuietly(res);
+      link.abort();
     }
     downSw.stop();
     summary =
@@ -1179,7 +1222,7 @@ class ProxyServer {
   Future<void> _pumpAndForward(
     UpstreamResult result,
     _StreamSegment seg, {
-    required SerializedSseWriter writer,
+    required ClientLink writer,
     required bool Function() shouldAbort,
   }) async {
     String mime;
@@ -1391,14 +1434,6 @@ class ProxyServer {
       },
     };
     return 'data: ${jsonEncode(map)}\n\n';
-  }
-
-  Future<void> _closeQuietly(HttpResponse res) async {
-    try {
-      await res.close().timeout(sseFlushTimeout);
-    } catch (_) {
-      // 对端已断开等情况:关闭失败无需再抛
-    }
   }
 
   /// 解析请求体里的 model / tools,识别客户端声明的提问工具。
@@ -1664,6 +1699,7 @@ class ProxyServer {
       'stream': streamRequests,
       'keepalive': keepaliveSent,
       'loopBreaks': loopBreaks,
+      'disconnects': clientDisconnects,
     },
     'keys': pool.stats(),
   };
@@ -1681,19 +1717,25 @@ class ProxyServer {
     res.headers.set('Access-Control-Expose-Headers', 'nvcf-reqid, nvcf-status');
   }
 
+  /// 上游错误体截断摘要(日志用,400 字符与 SSE 错误事件一致)。
+  /// 没有它,422 这类「日志里只有状态码」的问题只能去客户端日志反查。
+  static String _errorBodyDigest(List<int>? body) {
+    if (body == null || body.isEmpty) return '(空)';
+    String s;
+    try {
+      s = utf8.decode(body, allowMalformed: true).replaceAll('\n', ' ').trim();
+    } catch (_) {
+      return '(二进制 ${body.length}B)';
+    }
+    if (s.isEmpty) return '(空)';
+    return s.length > 400 ? '${s.substring(0, 400)}…' : s;
+  }
+
   Future<void> _json(HttpResponse res, int status, Object body) async {
     res.statusCode = status;
     res.headers.contentType = ContentType.json;
     // 同 SSE:默认 latin1 编码写不了中文,直接写 UTF-8 字节
     res.add(utf8.encode(jsonEncodeSafe(body)));
     await res.close();
-  }
-
-  static String jsonEncodeSafe(Object body) {
-    try {
-      return const JsonEncoder.withIndent('  ').convert(body);
-    } catch (_) {
-      return '{"error":"encode failed"}';
-    }
   }
 }

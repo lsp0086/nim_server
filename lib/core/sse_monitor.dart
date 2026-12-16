@@ -1,72 +1,10 @@
-import 'dart:async';
 import 'dart:convert';
-import 'dart:io';
 
-/// 串行化同一个 SSE 响应的 write + flush。
-///
-/// dart:io 的 HttpResponse.flush() 内部用 _isBound 防重入:并发调用会同步抛
-/// StateError("StreamSink is bound to a stream")。保活定时器和事件写出都往
-/// 同一个响应上写,不串行化就会互相打断——写事件时把这类错误当成客户端
-/// 断开(clientGone),提前掐断流,客户端侧表现为「断流」。
-class SerializedSseWriter {
-  SerializedSseWriter(this._res, {this.flushTimeout = defaultFlushTimeout});
-
-  final HttpResponse _res;
-  Future<void> _chain = Future<void>.value();
-
-  /// 已确认连接不可用(写失败 / 心跳超时)。
-  bool clientGone = false;
-  String? writeError;
-
-  /// 单次 write + flush 的最长时间。客户端静默断开(进程被杀 / 窗口关闭)时,
-  /// 底层 flush 可能永远不完成;没有超时兜底的话,保活会一直挂在半死连接上,
-  /// 白占上游并发。
-  final Duration flushTimeout;
-
-  static const Duration defaultFlushTimeout = Duration(seconds: 5);
-
-  /// 写入一段 SSE 文本;返回 false 表示连接已不可用。
-  Future<bool> write(String text) {
-    final task = _chain.then((_) async {
-      if (clientGone) return false;
-      try {
-        // 直接写 UTF-8 字节:HttpResponse 的默认编码是 latin1,且 flush 后
-        // encoding 不可变,中文事件用 write(String) 会抛「Contains invalid
-        // characters」。
-        _res.add(utf8.encode(text));
-        await _res.flush().timeout(flushTimeout);
-        return true;
-      } catch (e) {
-        clientGone = true;
-        writeError ??= '$e';
-        return false;
-      }
-    });
-    _chain = task.then<void>((_) {});
-    return task;
-  }
-
-  /// 写入一段原始字节(非 SSE 响应的透传路径);与 [write] 共用同一队列。
-  Future<bool> writeBytes(List<int> bytes) {
-    final task = _chain.then((_) async {
-      if (clientGone) return false;
-      try {
-        _res.add(bytes);
-        await _res.flush().timeout(flushTimeout);
-        return true;
-      } catch (e) {
-        clientGone = true;
-        writeError ??= '$e';
-        return false;
-      }
-    });
-    _chain = task.then<void>((_) {});
-    return task;
-  }
-}
-
-/// 客户端已断开(心跳写失败 / 上游读取期间发现):中止当前上游读取,
+/// 客户端已断开(读侧监听 / 写失败 / 上游读取期间发现):中止当前上游读取,
 /// 尽快释放并发与 Key。
+///
+/// 注:原 SerializedSseWriter 的写队列与 flush 超时语义已并入
+/// client_link.dart 的 ClientLink(接管原始 socket 后写错误真实上浮)。
 class ClientGoneAbort implements Exception {
   const ClientGoneAbort();
 }

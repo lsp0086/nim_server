@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert' show utf8;
 import 'dart:io';
 
 import 'app_paths.dart';
@@ -24,14 +25,25 @@ class LogEntry {
 }
 
 /// 内存日志 + 追加写文件(best effort),上限 1000 条。
+///
+/// 文件写入说明:请求高峰期 add() 的调用频率很高,若每次都 fire-and-forget
+/// 地 open/append/close,多个写入 future 会在同一文件上交错(实测出现过
+/// 字节级交错、整行丢失)。因此这里用单一长驻 IOSink + 串行写队列:同一
+/// 进程内严格按 add 顺序落盘。跨进程(如 CLI serve 与 GUI 同时运行)仍可能
+/// 交错,但两个进程本就各自有独立的写句柄与编码路径,不在此处解决。
 class LogStore {
-  LogStore({this.maxEntries = 1000});
+  LogStore({this.maxEntries = 1000, String? filePath}) : _filePath = filePath;
 
   final int maxEntries;
+
+  /// 覆盖日志文件路径(测试隔离用);null 时用 AppPaths.logFile。
+  final String? _filePath;
   final List<LogEntry> entries = [];
   final _controller = StreamController<LogEntry>.broadcast();
   bool _fileReady = false;
   bool _fileBroken = false;
+  IOSink? _sink;
+  Future<void> _fileChain = Future<void>.value();
 
   Stream<LogEntry> get stream => _controller.stream;
 
@@ -58,25 +70,42 @@ class LogStore {
 
   void clear() => entries.clear();
 
-  Future<void> _appendFile(LogEntry e) async {
-    if (_fileBroken) return;
-    if (!_fileReady) {
-      _fileReady = true;
-      await AppPaths.ensureDataDirs();
-    }
-    try {
-      final file = File(AppPaths.logFile);
-      await file.writeAsString(
-        '${e.time.toIso8601String()} [${e.levelText}] ${e.message}\n',
-        mode: FileMode.append,
-      );
-    } catch (err) {
-      // 文件不可写:只提示一次,后续降级为内存 + 控制台,不再静默
-      _fileBroken = true;
-      // ignore: avoid_print
-      print('日志文件写入失败(${AppPaths.logFile}): $err — 已降级为仅控制台输出');
-    }
+  Future<void> _appendFile(LogEntry e) {
+    final target = _filePath ?? AppPaths.logFile;
+    final task = _fileChain.then((_) async {
+      if (_fileBroken) return;
+      try {
+        if (!_fileReady) {
+          _fileReady = true;
+          if (_filePath == null) await AppPaths.ensureDataDirs();
+          _sink = File(target).openWrite(mode: FileMode.append, encoding: utf8);
+        }
+        _sink!.write(
+          '${e.time.toIso8601String()} [${e.levelText}] ${e.message}\n',
+        );
+        await _sink!.flush();
+      } catch (err) {
+        // 文件不可写/句柄失效:关掉旧句柄,只提示一次,后续降级为内存 + 控制台
+        _fileBroken = true;
+        try {
+          await _sink?.close();
+        } catch (_) {}
+        _sink = null;
+        // ignore: avoid_print
+        print('日志文件写入失败($target): $err — 已降级为仅控制台输出');
+      }
+    });
+    _fileChain = task;
+    return task;
   }
 
-  Future<void> dispose() async => _controller.close();
+  /// 等待文件写队列清空并关闭句柄(测试/退出时用)。
+  Future<void> dispose() async {
+    await _fileChain;
+    try {
+      await _sink?.close();
+    } catch (_) {}
+    _sink = null;
+    await _controller.close();
+  }
 }
