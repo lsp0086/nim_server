@@ -181,6 +181,7 @@ class NimUpstream {
     var identicalStreak = 0; // 校验类 4xx 连续相同错误(状态码+错误体)次数
 
     KeyInfo? heldKey; // 当前持有的 Key(不换 Key 时跨尝试复用)
+    KeyInfo? lastUsedKey; // 本次 send 最后实际使用的 Key,结果日志用(耗尽返回时不再丢成 dummy)
     var holding = false;
 
     // 归还持有的 Key(换 Key 或整个请求结束时);重复调用安全。
@@ -207,6 +208,7 @@ class NimUpstream {
         );
       }
       heldKey = key;
+      lastUsedKey = key;
       holding = true;
 
       HttpClientRequest? request;
@@ -270,6 +272,18 @@ class NimUpstream {
           // 上限后提前终止,避免对空气空转几分钟。
           pool.markOk(key);
           lastError = '上游 ${res.statusCode},同 Key 重试';
+        }
+        // 内容安全拦截是确定性错误:同一份输入换 Key / 重试都不会改变结果
+        // (实测同一上下文在 qwen/inkling/minimax 多个模型、300 个 Key 上
+        // 都被同一筛查拒绝)。立即终止,不再按 retryInterval 空转 3 次让
+        // 用户干等 ~17-22s;错误体原样返回,由上层透传给客户端。
+        if (isContentSafetyRejection(lastStatus, lastErrorBody)) {
+          onAttempt?.call(
+            attempt,
+            limit,
+            '内容安全拦截(input rejected by content safety),确定性错误,不再重试 (${key.masked})',
+          );
+          break;
         }
         onAttempt?.call(attempt, limit, '$lastError (${key.masked})');
         // 校验类 4xx 连续出现相同错误(同状态码 + 同错误体)达上限:
@@ -341,7 +355,7 @@ class NimUpstream {
             'type': 'cancelled',
           },
         }),
-        _dummyKey(),
+        lastUsedKey ?? _dummyKey(),
       );
     }
     return UpstreamResult.error(
@@ -354,7 +368,7 @@ class NimUpstream {
               'type': 'upstream_error',
             },
           }),
-      _dummyKey(),
+      lastUsedKey ?? _dummyKey(),
     );
   }
 
@@ -363,6 +377,36 @@ class NimUpstream {
 
   /// 校验类 4xx 连续相同错误(同状态码 + 同错误体)的提前终止阈值。
   static const int _identicalErrorLimit = 3;
+
+  /// 上游内容安全拦截的错误体特征(小写匹配)。NVIDIA NIM 网关对输入做
+  /// 安全筛查,命中时返回 422/400 与 "input rejected by content safety
+  /// screening";OpenAI 风格的 content_filter / content_policy 一并覆盖。
+  static const List<String> _contentSafetyMarkers = <String>[
+    'content safety',
+    'safety screening',
+    'input rejected by content',
+    'content_filter',
+    'content filter',
+    'content policy',
+    'content_policy',
+    'content management policy',
+  ];
+
+  /// 是否为内容安全拦截:4xx 且错误体命中筛查特征。这类拒绝由请求内容
+  /// (系统提示 / tools 定义 / 对话历史 / 工具输出)触发,与 Key、限流、
+  /// 网络无关,重试或换 Key 都是同一答案,应快速失败而非空转重试。
+  static bool isContentSafetyRejection(int status, List<int>? body) {
+    if (status < 400 || status >= 500 || body == null || body.isEmpty) {
+      return false;
+    }
+    String s;
+    try {
+      s = utf8.decode(body, allowMalformed: true).toLowerCase();
+    } catch (_) {
+      return false;
+    }
+    return _contentSafetyMarkers.any((m) => s.contains(m));
+  }
 
   static bool _bytesEqual(List<int>? a, List<int>? b) {
     if (a == null || b == null) return false;

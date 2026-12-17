@@ -74,6 +74,7 @@ class AppController extends ChangeNotifier {
       maxConcurrentRequests: config.maxConcurrentRequests,
       streamIdleTimeout: Duration(seconds: config.streamIdleTimeoutSeconds),
       autoContinueStream: config.autoContinueStream,
+      dumpBlockedBody: config.dumpBlockedBody,
       virtualModels: config.virtualModels,
       switchOptionsByAlias: config.switchOptionsByAlias,
       switchActiveByAlias: config.switchActiveByAlias,
@@ -120,6 +121,7 @@ class AppController extends ChangeNotifier {
     }
     try {
       config.apiKey = server!.apiKey = config.apiKey;
+      await log.resetForRestart(); // 每次启动服务清空旧日志文件
       await server!.start();
       log.info('客户端接入地址: ${server!.address}  固定 Key: ${config.apiKey}');
       _scheduleRefreshTimer();
@@ -148,6 +150,7 @@ class AppController extends ChangeNotifier {
       return;
     }
     try {
+      await log.resetForRestart(); // 重启服务同样清空旧日志文件
       await server!.start();
       scheduleRefreshTimer();
     } catch (e) {
@@ -280,7 +283,8 @@ class AppController extends ChangeNotifier {
       ..apiKey = config.apiKey
       ..maxConcurrentRequests = config.maxConcurrentRequests
       ..streamIdleTimeout = Duration(seconds: config.streamIdleTimeoutSeconds)
-      ..autoContinueStream = config.autoContinueStream;
+      ..autoContinueStream = config.autoContinueStream
+      ..dumpBlockedBody = config.dumpBlockedBody;
     upstream
       ..maxAttempts = config.maxAttempts
       ..retryInterval = Duration(seconds: config.retryIntervalSeconds)

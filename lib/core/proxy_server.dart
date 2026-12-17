@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
 
+import 'app_paths.dart';
 import 'key_pool.dart';
 import 'client_link.dart';
 import 'log_store.dart';
@@ -117,6 +118,7 @@ class ProxyServer {
     this.streamIdleTimeout = const Duration(seconds: 120),
     this.streamKeepaliveInterval = const Duration(seconds: 2),
     this.autoContinueStream = false,
+    this.dumpBlockedBody = false,
     Map<String, String>? virtualModels,
     Map<String, List<String>>? switchOptionsByAlias,
     Map<String, int>? switchActiveByAlias,
@@ -152,6 +154,10 @@ class ProxyServer {
   /// 自动续流:流式收尾不再弹用户确认(假审批),改由 AI 连审 3 轮;
   /// 任一轮判未完成就自动续跑拼接(最多 2 轮),三轮全过才收尾。
   bool autoContinueStream;
+
+  /// 内容安全拦截转储开关(配置/界面同步,默认关)。关闭时 _dumpBlockedBody
+  /// 直接返回、不写请求体文件;转储含完整对话与系统提示,属敏感诊断数据。
+  bool dumpBlockedBody;
 
   final RequestGate _gate;
   int _overloadRejected = 0;
@@ -917,6 +923,20 @@ class ProxyServer {
       }
 
       if (!roundOk) {
+        // 内容安全拦截:转储实际发送的请求体(系统提示/tools/历史)供离线定位,
+        // 仅命中筛查时写、不含 Key;客户端取消(499)已在上面 break,不会到这。
+        if (NimUpstream.isContentSafetyRejection(
+          result.status,
+          result.bodyBytes,
+        )) {
+          await _dumpBlockedBody(
+            path: path,
+            status: result.status,
+            requestBody: sendBody,
+            upstreamBody: result.bodyBytes,
+            alias: rewrite.alias,
+          );
+        }
         // 响应头已在等上游前提交,状态码不能再改:优先假审批 / 自动续流,
         // 否则用 SSE 错误事件 + [DONE] 收尾,客户端拿到格式合法的结束。
         await finishInterrupted(
@@ -1156,6 +1176,22 @@ class ProxyServer {
       log.warn(desc);
     } else {
       log.error('$desc — 上游错误体: ${_errorBodyDigest(result.bodyBytes)}');
+    }
+
+    // 内容安全拦截:转储实际发送的请求体(系统提示/tools/历史)到本机日志目录,
+    // 供离线定位触发段;仅命中筛查时写、不含 Authorization/Key;取消(499)不转储。
+    if (!session.isCancelled &&
+        NimUpstream.isContentSafetyRejection(
+          result.status,
+          result.bodyBytes,
+        )) {
+      await _dumpBlockedBody(
+        path: path,
+        status: result.status,
+        requestBody: bytes,
+        upstreamBody: result.bodyBytes,
+        alias: rewrite.alias,
+      );
     }
 
     if (!session.isCancelled) {
@@ -1729,6 +1765,54 @@ class ProxyServer {
     }
     if (s.isEmpty) return '(空)';
     return s.length > 400 ? '${s.substring(0, 400)}…' : s;
+  }
+
+  /// 内容安全拦截诊断:把被拒的完整请求体(messages/tools)与上游错误体
+  /// 转储到本机日志目录,供离线定位是系统提示 / 工具定义 / 哪条历史或工具
+  /// 输出触发。仅在命中内容安全筛查时由流式/非流式错误路径调用;不写
+  /// Authorization 头或 Key;转储失败只记日志,不影响错误透传。文件只在
+  /// 用户本机应用数据目录,可随时删除,不需要时可关闭该转储。
+  Future<void> _dumpBlockedBody({
+    required String path,
+    required int status,
+    required List<int>? requestBody,
+    required List<int>? upstreamBody,
+    String? alias,
+  }) async {
+    if (!dumpBlockedBody) return; // 开关关闭:不写任何请求体转储文件
+    try {
+      await AppPaths.ensureDataDirs();
+      dynamic requestJson;
+      if (requestBody != null && requestBody.isNotEmpty) {
+        final text = utf8.decode(requestBody, allowMalformed: true);
+        try {
+          requestJson = jsonDecode(text);
+        } catch (_) {
+          requestJson = text; // 非合法 JSON 时原样存文本
+        }
+      }
+      String? upstreamError;
+      if (upstreamBody != null && upstreamBody.isNotEmpty) {
+        upstreamError = utf8.decode(upstreamBody, allowMalformed: true);
+      }
+      final now = DateTime.now();
+      final stamp = now.toIso8601String().replaceAll(RegExp(r'[:.]'), '-');
+      final file = File('${AppPaths.logDir}/blocked_body_$stamp.json');
+      final dump = <String, dynamic>{
+        'time': now.toIso8601String(),
+        'path': path,
+        'status': status,
+        'alias': ?alias,
+        'upstreamError': upstreamError,
+        'requestBody': requestJson,
+      };
+      await file.writeAsString(
+        const JsonEncoder.withIndent('  ').convert(dump),
+      );
+      log.warn('内容安全拦截请求体已转储(仅本机、不含 Key): ${file.path}');
+    } catch (e) {
+      log.warn('内容安全拦截请求体转储失败: $e');
+    }
   }
 
   Future<void> _json(HttpResponse res, int status, Object body) async {

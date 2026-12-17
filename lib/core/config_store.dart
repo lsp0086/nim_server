@@ -19,6 +19,7 @@ class AppConfig {
     this.maxInFlightPerKey = 1,
     this.streamIdleTimeoutSeconds = 120,
     this.autoContinueStream = false,
+    this.dumpBlockedBody = false,
     Map<String, String>? virtualModelsInit,
     this.switchAlias = 'nim-switch',
     List<String>? switchOptionsInit,
@@ -75,6 +76,10 @@ class AppConfig {
   /// 自动续流:流式收尾不再弹用户确认(假审批),改由 AI �连审 3 轮;
   /// 任一轮判未完成直接续跑拼接,三轮全过才收尾。
   bool autoContinueStream;
+
+  /// 内容安全拦截时是否把完整请求体转储到日志目录(诊断用,含对话/系统提示/
+  /// 工具定义,默认关闭;仅排查"被内容安全拦截"时临时打开,排查完关闭)。
+  bool dumpBlockedBody;
 
   /// 虚拟模型表:别名 → 真实模型 id。
   /// 请求体里的 model 命中别名时,代理会改写成真实模型再转发,
@@ -162,6 +167,8 @@ class AppConfig {
                 .clamp(10, 3600);
         config.autoContinueStream =
             json['autoContinueStream'] as bool? ?? config.autoContinueStream;
+        config.dumpBlockedBody =
+            json['dumpBlockedBody'] as bool? ?? config.dumpBlockedBody;
         final vm = json['virtualModels'];
         if (vm is Map) {
           config.virtualModels = vm.map(
@@ -243,6 +250,7 @@ class AppConfig {
         'maxInFlightPerKey': maxInFlightPerKey,
         'streamIdleTimeoutSeconds': streamIdleTimeoutSeconds,
         'autoContinueStream': autoContinueStream,
+        'dumpBlockedBody': dumpBlockedBody,
         'virtualModels': virtualModels,
         'switchAlias': switchAlias,
         'switchOptions': switchOptions,

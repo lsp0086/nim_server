@@ -4,6 +4,9 @@
 # 打包完成后清理构建缓存(build/ 与 .dart_tool/)。
 set -euo pipefail
 cd "$(dirname "$0")"
+rm -rf build
+rm -rf ./.dart_tool/flutter_build
+echo "===> 清理旧的build"  
 
 # ---------- 定位 flutter ----------
 FLUTTER_BIN="${FLUTTER_BIN:-}"

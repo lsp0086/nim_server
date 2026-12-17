@@ -47,5 +47,41 @@ void main() {
       expect(content, contains('upstream unavailable'));
       expect(content.indexOf('多行消息'), lessThan(content.indexOf('upstream')));
     });
+
+    test('文件大小上限:超过 maxFileBytes 后停止写文件', () async {
+      final dir = await Directory.systemTemp.createTemp('nimlog');
+      addTearDown(() => dir.delete(recursive: true));
+      final path = '${dir.path}/nim_server.log';
+
+      final log = LogStore(filePath: path, maxFileBytes: 400);
+      for (var i = 0; i < 50; i++) {
+        log.info('before-$i-${'x' * 20}');
+      }
+      await log.dispose();
+
+      final content = await File(path).readAsString();
+      // 每行带时间戳约 60+ 字节,400 字节上限后不再写;50 行全量会远超 600。
+      expect(content.length, lessThan(600));
+      expect(
+        content.split('\n').where((l) => l.contains('before-')).length,
+        lessThan(50),
+      );
+    });
+
+    test('重启清空:resetForRestart 截断旧内容后重新写', () async {
+      final dir = await Directory.systemTemp.createTemp('nimlog');
+      addTearDown(() => dir.delete(recursive: true));
+      final path = '${dir.path}/nim_server.log';
+
+      final log = LogStore(filePath: path);
+      log.info('before-line');
+      await log.resetForRestart(); // 模拟每次重启服务
+      log.info('after-line');
+      await log.dispose();
+
+      final content = await File(path).readAsString();
+      expect(content, isNot(contains('before-line')));
+      expect(content, contains('after-line'));
+    });
   });
 }

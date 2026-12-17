@@ -32,9 +32,17 @@ class LogEntry {
 /// 进程内严格按 add 顺序落盘。跨进程(如 CLI serve 与 GUI 同时运行)仍可能
 /// 交错,但两个进程本就各自有独立的写句柄与编码路径,不在此处解决。
 class LogStore {
-  LogStore({this.maxEntries = 1000, String? filePath}) : _filePath = filePath;
+  LogStore({
+    this.maxEntries = 1000,
+    this.maxFileBytes = 1024 * 1024,
+    String? filePath,
+  }) : _filePath = filePath;
 
   final int maxEntries;
+
+  /// 日志文件大小上限(字节)。单次运行落盘超过后停止写文件(内存/控制台不受
+  /// 影响),防止重试风暴把文件无限撑大;重启服务时 resetForRestart 清空并重新计数。
+  final int maxFileBytes;
 
   /// 覆盖日志文件路径(测试隔离用);null 时用 AppPaths.logFile。
   final String? _filePath;
@@ -42,6 +50,8 @@ class LogStore {
   final _controller = StreamController<LogEntry>.broadcast();
   bool _fileReady = false;
   bool _fileBroken = false;
+  bool _fileCapped = false;
+  int _fileBytes = 0;
   IOSink? _sink;
   Future<void> _fileChain = Future<void>.value();
 
@@ -80,10 +90,18 @@ class LogStore {
           if (_filePath == null) await AppPaths.ensureDataDirs();
           _sink = File(target).openWrite(mode: FileMode.append, encoding: utf8);
         }
-        _sink!.write(
-          '${e.time.toIso8601String()} [${e.levelText}] ${e.message}\n',
-        );
+        if (_fileCapped) return; // 达上限:本次运行不再落盘,内存/控制台照常
+        final line =
+            '${e.time.toIso8601String()} [${e.levelText}] ${e.message}\n';
+        _sink!.write(line);
         await _sink!.flush();
+        _fileBytes += utf8.encode(line).length;
+        if (!_fileCapped && _fileBytes >= maxFileBytes) {
+          _fileCapped = true;
+          // ignore: avoid_print
+          print('日志文件达到上限 $maxFileBytes 字节,本次运行停止写文件;'
+              '重启服务会清空重建。');
+        }
       } catch (err) {
         // 文件不可写/句柄失效:关掉旧句柄,只提示一次,后续降级为内存 + 控制台
         _fileBroken = true;
@@ -96,6 +114,43 @@ class LogStore {
       }
     });
     _fileChain = task;
+    return task;
+  }
+
+  /// 重启服务时清空日志:串行等待在途写入,关闭句柄并把文件截断为 0,
+  /// 重置上限/降级状态,使后续日志重新追加到空文件。内存 entries 与 UI 不清。
+  Future<void> resetForRestart() {
+    final task = _fileChain.then((_) async {
+      try {
+        await _sink?.flush();
+      } catch (_) {}
+      try {
+        await _sink?.close();
+      } catch (_) {}
+      _sink = null;
+      _fileReady = false;
+      _fileCapped = false;
+      _fileBytes = 0;
+      final target = _filePath ?? AppPaths.logFile;
+      try {
+        if (_filePath == null) await AppPaths.ensureDataDirs();
+        final f = File(target);
+        if (await f.exists()) {
+          await f.writeAsBytes(
+            const <int>[],
+            mode: FileMode.write,
+            flush: true,
+          );
+        }
+        _fileBroken = false;
+      } catch (e) {
+        // 截断失败(只读/测试沙箱等):保持降级标记,不影响内存与控制台日志
+        _fileBroken = true;
+        // ignore: avoid_print
+        print('日志重启清空失败($target): $e');
+      }
+    });
+    _fileChain = task.catchError((_) {});
     return task;
   }
 

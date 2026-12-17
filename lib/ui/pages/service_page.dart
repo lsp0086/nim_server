@@ -287,6 +287,33 @@ class _ServicePageState extends State<ServicePage> {
                 ),
               ),
               const SizedBox(height: AppTheme.s4),
+              Container(
+                decoration: BoxDecoration(
+                  color: AppTheme.surfaceAlt,
+                  borderRadius: BorderRadius.circular(AppTheme.r10),
+                  border: Border.all(color: AppTheme.border),
+                ),
+                child: SwitchListTile(
+                  contentPadding: const EdgeInsets.symmetric(horizontal: 12),
+                  title: const Text(
+                    '内容安全拦截时转储请求体',
+                    style: TextStyle(fontSize: 13),
+                  ),
+                  subtitle: Text(
+                    '仅排查 input rejected by content safety 时临时打开:'
+                    '被拦请求的完整系统提示/工具/历史写到日志目录 blocked_body_*.json'
+                    '(含对话数据、不含 Key);定位后请关闭并删除文件',
+                    style: TextStyle(
+                      fontSize: 11,
+                      color: AppTheme.textSecondary,
+                    ),
+                  ),
+                  value: c.config.dumpBlockedBody,
+                  onChanged: (v) =>
+                      setState(() => c.config.dumpBlockedBody = v),
+                ),
+              ),
+              const SizedBox(height: AppTheme.s4),
               Text(
                 '除 200 外一律重试;流式请求从进入代理到交互完成全程发送 SSE '
                 '等待帧(排队期间也不间断),上游假死/断流时只重开上游连接、'
